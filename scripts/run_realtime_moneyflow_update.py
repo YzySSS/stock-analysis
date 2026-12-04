@@ -192,7 +192,7 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int) -> dict:
         source_code=VALUES(source_code), name=VALUES(name), trade_date=VALUES(trade_date), quote_time=VALUES(quote_time),
         latest_price=VALUES(latest_price), pct_chg=VALUES(pct_chg), turnover_rate=VALUES(turnover_rate),
         inflow_amount=VALUES(inflow_amount), outflow_amount=VALUES(outflow_amount), net_amount=VALUES(net_amount),
-        amount=VALUES(amount), source=VALUES(source), source_unit=VALUES(source_unit)
+        amount=VALUES(amount), source=VALUES(source), source_unit=VALUES(source_unit), updated_at=CURRENT_TIMESTAMP
     """
     intraday_sql = """
     INSERT INTO stock_realtime_moneyflow_intraday (

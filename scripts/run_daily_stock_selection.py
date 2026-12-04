@@ -19,6 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.data_quality.daily_selection_inputs import daily_selector_factory
 from app.jobs.readiness import build_operational_readiness
 from app.shared.db import mysql_read_conn
 from app.shared.mysql_lock import acquire_mysql_advisory_lock, release_mysql_advisory_lock
@@ -277,7 +278,9 @@ def run(*, dry_run: bool = False, save_only: bool = False,
         # Build current local inputs first; never silently reuse yesterday's data.
         if not strategy._sentiment_read_model_enabled():
             raise RuntimeError("daily selection requires USE_SENTIMENT_READ_MODEL=true")
-        snapshot = SentimentSnapshotMaterializationService().materialize(
+        snapshot = SentimentSnapshotMaterializationService(
+            selector_factory=daily_selector_factory,
+        ).materialize(
             strategy_id=STRATEGY_ID, max_picks=MAX_PICKS,
         )
         decision = datetime.fromisoformat(str(snapshot.get("decision_as_of")))

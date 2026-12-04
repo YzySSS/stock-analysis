@@ -196,7 +196,7 @@ def save_rows(rows: list[FundFlowRow], retention_days: int) -> dict:
         sector_index=VALUES(sector_index), pct_chg=VALUES(pct_chg), inflow_amount=VALUES(inflow_amount),
         outflow_amount=VALUES(outflow_amount), net_amount=VALUES(net_amount), company_count=VALUES(company_count),
         leading_stock=VALUES(leading_stock), leading_stock_pct_chg=VALUES(leading_stock_pct_chg),
-        leading_stock_price=VALUES(leading_stock_price), source=VALUES(source), source_unit=VALUES(source_unit)
+        leading_stock_price=VALUES(leading_stock_price), source=VALUES(source), source_unit=VALUES(source_unit), updated_at=CURRENT_TIMESTAMP
     """
     intraday_sql = """
     INSERT INTO market_sector_fund_flow_intraday (

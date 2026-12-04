@@ -943,6 +943,34 @@ function renderSelectionResultCards(items = [], emptyText = '暂无达标标的'
   }).join('');
 }
 
+function selectionFinancialHint(metrics = {}) {
+  const context = metrics.financial_data_context;
+  if (context?.role === 'supplementary_not_used_in_scoring') {
+    const status = context.status === 'available' ? '已补充已公告财报与日频估值' : '基本面补充仍有缺项';
+    return `${status}，仅供参考、未参与本次舆情评分`;
+  }
+  const fields = ['pe_tushare', 'pb_tushare', 'roe', 'roa', 'grossprofit_margin', 'netprofit_margin', 'revenue_yoy', 'profit_yoy', 'eps'];
+  const present = fields.filter(key => metrics[key] != null).length;
+  if (!present) return '本次未记录基本面，不代表底库无数据';
+  return present === fields.length ? '已记录基本面字段齐全' : '已记录基本面仍有缺项';
+}
+
+function selectionMoneyflowHint(metrics = {}) {
+  const context = metrics.moneyflow_data_context;
+  if (context) {
+    if (context.usable) return `资金：盘中采集 ${context.collection_time || '-'}，上游行情时钟未核实`;
+    if (context.fallback === 'daily_complete' && context.daily_moneyflow_available === true) {
+      return `资金：盘中快照缺失或过期，使用已完成日频数据（${context.daily_trade_date || metrics.trade_date || '-'}）`;
+    }
+    return '资金：盘中快照缺失或过期，日频资金也未核实，不能视作有效资金确认';
+  }
+  const day = String(metrics.realtime_mf_trade_date || '').slice(0, 10);
+  const decisionDay = String(metrics.decision_as_of || metrics.realtime_trade_date || '').slice(0, 10);
+  if (day && decisionDay && day !== decisionDay) return `历史记录资金日期 ${day}，不代表当日实时资金`;
+  if (day) return `历史记录资金日期 ${day}；接收及上游时钟未核实`;
+  return '本次未记录可核实的盘中资金时钟';
+}
+
 function normalizeRunResponse(result) {
   const runDate = result.run_id?.match(/^selection(?:_preview)?_(\d{4})(\d{2})(\d{2})_/) ? `${result.run_id.match(/^selection(?:_preview)?_(\d{4})(\d{2})(\d{2})_/)[1]}-${result.run_id.match(/^selection(?:_preview)?_(\d{4})(\d{2})(\d{2})_/)[2]}-${result.run_id.match(/^selection(?:_preview)?_(\d{4})(\d{2})(\d{2})_/)[3]}` : null;
   const items = (result.results || []).map((item) => {
@@ -1130,11 +1158,8 @@ function renderSelectionResults(data) {
     const saveKey = buildSelectionPersistKey(item);
     const isSaved = savedSelectionKeys.has(saveKey);
     const factorSummary = formatFactorSummary(item.factors || factorScores);
-    const fundamentalMissingFields = Array.isArray(factorScores.fundamental_missing_fields) ? factorScores.fundamental_missing_fields : [];
-    const fundamentalCompleteness = factorScores.fundamental_completeness == null ? null : Number(factorScores.fundamental_completeness) * 100;
-    const fundamentalHint = fundamentalMissingFields.length
-      ? `基本面完整度 ${formatNumber(fundamentalCompleteness, 0)}% · 缺失 ${fundamentalMissingFields.join(', ')}`
-      : `基本面完整度 ${formatNumber(fundamentalCompleteness, 0)}% · 关键字段齐全`;
+    const fundamentalHint = selectionFinancialHint(factorScores);
+    const moneyflowHint = selectionMoneyflowHint(factorScores);
     const tradePlanText = formatTradePlanInline(item.trade_plan, item.trade_plan_status);
     const turtlePlanText = formatTurtleShadowInline(item.trade_plan);
     const researchEntryText = item.research_entry_assessment?.research_only
@@ -1164,6 +1189,7 @@ function renderSelectionResults(data) {
       `基础打分：value=${factorScores.value_score ?? '-'}, quality=${factorScores.quality_score ?? '-'}, stability=${factorScores.stability_score ?? '-'}, data=${factorScores.data_quality_score ?? '-'}, completeness=${factorScores.completeness_score ?? '-'}`,
       peStatusHint,
       `基本面：${fundamentalHint}`,
+      moneyflowHint,
       `详细原因：${reasonsList.join('；') || '-'}`,
       `详细风险：${risksList.join('；') || '-'}`,
     ].join('\n');
@@ -1203,6 +1229,7 @@ function renderSelectionResults(data) {
           <div class="muted">共 ${risksList.length} 条</div>
           ${peStatusHint ? `<div class="muted">${escapeHtml(peStatusHint)}</div>` : ''}
           <div class="muted">${escapeHtml(fundamentalHint)}</div>
+          <div class="muted">${escapeHtml(moneyflowHint)}</div>
         </td>
         <td>
           <button class="btn ${isSaved ? 'btn-secondary' : 'btn-primary'}" type="button" data-selection-save="${escapeHtml(saveKey)}" ${isSaved ? 'disabled' : ''}>${isSaved ? '已保存' : '保存'}</button>
