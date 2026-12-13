@@ -14,9 +14,11 @@ from pymysql.err import IntegrityError
 from app.jobs.errors import record_job_error
 from app.jobs.mysql_state import MySQLJobStateRepository, MySQLJobTable, StaleRecoveryResult
 from app.shared.cache import get_cache_backend
+from app.shared.market_clock import SHANGHAI_TZ
 from app.shared.instrument_policy import SUPPORTED_SELECTION_INSTRUMENT_TYPES, require_supported_instrument
 from app.stock_selection.forward_observation import ForwardObservationRepository
 from app.stock_selection.repository import SelectionRepository
+from app.stock_selection.signal_contract import project_visibility
 from app.stock_selection.selector import SENTIMENT_STRATEGY_IDS
 from app.strategies.service import StrategyService
 
@@ -71,6 +73,7 @@ class SelectionTaskPayload(BaseModel):
     input_snapshot_id: str | None = Field(default=None, max_length=96)
     strategy_version: str | None = Field(default=None, max_length=32)
     data_freshness: dict[str, Any] = Field(default_factory=dict)
+    refresh_snapshot: bool = False
     forward_protocol_id: str | None = Field(default=None, min_length=1, max_length=96)
     forward_observation_id: str | None = Field(default=None, min_length=1, max_length=96)
 
@@ -107,16 +110,29 @@ class SelectionRunService:
         strategy_id = str(request.get("strategy_id") or "").strip()
         if not strategy_id:
             raise ValueError("当前未设置默认策略，请明确指定 strategy_id")
-        capability = strategy_service.require_runtime_ready(strategy_id, instrument_type=instrument_type)
+        refresh = bool(request.get("refresh_snapshot"))
+        if refresh:
+            if (strategy_id not in SENTIMENT_STRATEGY_IDS or request.get("forward_protocol_id")
+                    or request.get("input_snapshot_id") or request.get("market_board") not in (None, "", "all")):
+                raise ValueError("重算仅支持全市场手动舆情研究，不能指定旧快照或前瞻协议")
+            # A first snapshot cannot require an already-published one. Full
+            # source checks still run in the materializer before publication.
+            capability = strategy_service.get_strategy_meta(strategy_id)
+            if not capability.get("executable") or capability.get("capability", {}).get("runtime_status") != "enabled":
+                raise ValueError("当前策略未启用")
+        else:
+            capability = strategy_service.require_runtime_ready(strategy_id, instrument_type=instrument_type)
         if bool(request.get("forward_protocol_id")) != bool(request.get("forward_observation_id")):
             raise ValueError("forward_protocol_id and forward_observation_id must be supplied together")
         effective_limit = request.get("max_picks") if request.get("max_picks") is not None else request.get("limit")
         idempotency_date = self._latest_data_trade_date()
-        snapshot_meta = self._resolve_submission_snapshot_meta(
+        snapshot_meta = {} if refresh else self._resolve_submission_snapshot_meta(
             strategy_service=strategy_service,
             strategy_id=strategy_id,
             strategy_version=str(capability.get("version") or ""),
         )
+        if snapshot_meta and request.get("market_board") not in (None, "", "all"):
+            raise ValueError("已发布快照只包含全市场入选结果，暂不支持按板块重排")
         request_payload = SelectionTaskPayload(
             **{
                 **request,
@@ -134,11 +150,22 @@ class SelectionRunService:
                     "trade_date": str(snapshot_meta.get("trade_date") or idempotency_date),
                     "published_at": snapshot_meta.get("published_at"),
                     "decision_as_of": snapshot_meta.get("decision_as_of"),
+                    "decision_clock_mode": snapshot_meta.get("decision_clock_mode"),
                     "freshness_seconds": snapshot_meta.get("freshness_seconds"),
                     "coverage_ratio": snapshot_meta.get("coverage_ratio"),
                 },
             }
         ).model_dump()
+        if refresh:
+            request_payload["data_freshness"] = {
+                "status": "refresh_pending", "scope": "local_inputs_only",
+                "requested_minute": datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M"),
+            }
+        else:
+            # Preserve active idempotency keys across a rolling worker upgrade.
+            request_payload.pop("refresh_snapshot")
+            if request_payload["data_freshness"]["decision_clock_mode"] is None:
+                request_payload["data_freshness"].pop("decision_clock_mode")
         idempotency_key = self._idempotency_key(request_payload, idempotency_date)
         existing = self._get_active_by_idempotency(idempotency_key)
         if existing:
@@ -179,33 +206,19 @@ class SelectionRunService:
         strategy_id: str,
         strategy_version: str,
     ) -> Dict[str, Any]:
-        """Pin one ready snapshot only when the sentiment read model is active.
-
-        Process-local memory pointers are not shared between the materializer,
-        API and worker. A pointer miss therefore falls back to a manifest-only
-        MySQL read; it never loads candidate rows or runs the live selector.
-        """
+        """Only the committed manifest can choose the input for a new run."""
 
         if (
             strategy_id not in SENTIMENT_STRATEGY_IDS
-            or not strategy_service._sentiment_read_model_enabled()
+            or (strategy_id != "a_share_sentiment_v06"
+                and not strategy_service._sentiment_read_model_enabled())
         ):
             return {}
 
-        try:
-            cached = get_cache_backend().get(
-                f"sentiment:snapshot:latest:{strategy_id}"
-            )
-        except Exception:
-            cached = None
-        snapshot_meta = dict(cached) if isinstance(cached, dict) else {}
-        cached_version = str(snapshot_meta.get("strategy_version") or "")
-        if not snapshot_meta.get("snapshot_id") or cached_version != strategy_version:
-            manifest = strategy_service.sentiment_snapshots.latest_complete_manifest(
-                strategy_id=strategy_id,
-                strategy_version=strategy_version,
-            )
-            snapshot_meta = dict(manifest or {})
+        manifest = strategy_service.sentiment_snapshots.latest_complete_manifest(
+            strategy_id=strategy_id, strategy_version=strategy_version,
+        )
+        snapshot_meta = dict(manifest or {})
 
         if not snapshot_meta.get("snapshot_id"):
             raise ValueError(
@@ -215,7 +228,7 @@ class SelectionRunService:
         return snapshot_meta
 
     def get_run(self, run_id: str, include_result: bool = True) -> Dict[str, Any]:
-        row = self.repository.get_run(run_id)
+        row = self.repository.get_run(run_id, include_result=include_result)
         if not row:
             raise ValueError("selection run not found")
         payload = self._normalize_row(row, include_result=include_result)
@@ -292,7 +305,17 @@ class SelectionRunService:
                 daemon=True,
             )
             heartbeat.start()
-            result = StrategyService().run_strategy(
+            if request.refresh_snapshot and not request.input_snapshot_id:
+                request.input_snapshot_id = self._refresh_inputs(request, run_id, worker_id)
+            if request.refresh_snapshot:
+                from app.strategies.capability import StrategyCapabilityService
+                StrategyCapabilityService.invalidate_dataset_snapshot()
+            strategy = StrategyService()
+            if (not request.input_snapshot_id and request.strategy_id in SENTIMENT_STRATEGY_IDS
+                    and request.data_freshness.get("status") == "snapshot_unpublished"
+                    and strategy._sentiment_read_model_enabled()):
+                raise ValueError("任务提交时未绑定快照，读取模式已改变，请重新提交")
+            result = strategy.run_strategy(
                 strategy_id=request.strategy_id,
                 limit=request.max_picks,
                 instrument_type=request.instrument_type,
@@ -322,6 +345,20 @@ class SelectionRunService:
             logger.exception("selection run failed run_id=%s", run_id)
             error_code = "invalid_request" if isinstance(exc, ValidationError) else "selection_failed"
             self._finish_failed(run_id, worker_id, error_code, str(exc), request)
+
+    @staticmethod
+    def _refresh_inputs(request: SelectionTaskPayload, run_id: str, worker_id: str) -> str:
+        from app.stock_selection.sentiment_snapshot import SentimentCandidateSnapshotRepository
+        from app.stock_selection.sentiment_snapshot_materializer import SentimentSnapshotMaterializationService
+
+        repository = SentimentCandidateSnapshotRepository(publication_owner=(run_id, worker_id))
+        materializer = SentimentSnapshotMaterializationService(snapshot_repository=repository)
+        published = materializer.materialize(strategy_id=request.strategy_id)
+        if (published.get("snapshot_status") != "ready" or published.get("quality_status") != "passed"
+                or published.get("strategy_version") != request.strategy_version
+                or published.get("strategy_id") != request.strategy_id or not published.get("snapshot_id")):
+            raise ValueError("重算未生成同策略版本的完整快照，不能回退至旧结果")
+        return str(published["snapshot_id"])
 
     def _latest_data_trade_date(self) -> date:
         value = self.repository.latest_data_trade_date()
@@ -494,5 +531,8 @@ class SelectionRunService:
             "updated_at": _dt(row.get("updated_at")),
         }
         if include_result:
+            if isinstance(result, dict) and "results" in result:
+                result = project_visibility(result)
+                payload["data_freshness"] = {**payload["data_freshness"], **result["data_freshness"]}
             payload["result"] = result
         return payload

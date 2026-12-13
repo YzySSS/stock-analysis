@@ -128,6 +128,30 @@ class DisplayCacheTests(unittest.TestCase):
         self.assertTrue(warmer.stop_event.is_set())
         warmer.thread.join.assert_called_once_with(timeout=2)
 
+    def test_redis_outage_warms_display_only_indices_not_tracking_projection(self):
+        from app.api.routes import tracking
+        from app.dashboard import index_market
+
+        client = AtomicRedis()
+        client.fail = True
+        memory = InMemoryCacheBackend()
+        memory.set("tracking-old", {"old": True})
+        backend = RedisCacheBackend(redis_url=None, client=client, fallback=memory)
+        warmer = cache.DisplayWarmer()
+        with patch.object(cache, "get_cache_backend", return_value=backend), \
+             patch.object(tracking, "get_cache_backend", return_value=backend), \
+             patch.object(index_market, "get_cache_backend", return_value=backend), \
+             patch.object(index_market, "_load_quotes", return_value={"quotes": {}}), \
+             patch.object(index_market, "_load_series", return_value={"status": "available"}), \
+             patch.object(cache, "warm_cycle") as cycle, \
+             patch.object(warmer.stop_event, "wait", side_effect=lambda _: warmer.stop_event.set()):
+            warmer.run()
+            cycle.assert_not_called()
+            self.assertIsNone(tracking._get_cached_tracking_summary("tracking-old"))
+            tracking._cache_tracking_summary("tracking-new", {"new": True})
+            self.assertIsNone(memory.get("tracking-new"))
+            self.assertEqual(index_market.index_series("sh000001", "minute")["status"], "available")
+
 
 if __name__ == '__main__':
     unittest.main()

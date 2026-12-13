@@ -62,66 +62,93 @@ class DashboardIndexTests(unittest.TestCase):
                     market.index_series(symbol, period)
             session.assert_not_called()
 
-    def test_expired_cache_returns_immediately_and_schedules_only_one_refresh(self):
-        cache = InMemoryCacheBackend()
-        key = "dashboard:index-display:v1:test"
-        try:
-            with patch.object(market, "get_cache_backend", return_value=cache), patch.object(market.time, "time", return_value=1000):
-                data = market._cached("test", lambda: {"status": "available", "trade_date": "2026-11-12"})
-                self.assertFalse(data["cache_stale"])
-            with patch.object(market, "get_cache_backend", return_value=cache), patch.object(market.time, "time", return_value=1040), patch.object(market._REFRESH_EXECUTOR, "submit") as submit:
-                def blocked_provider():
-                    self.fail("expired display cache must not wait for provider")
-                for _ in range(3):
-                    data = market._cached("test", blocked_provider)
-                    self.assertTrue(data["cache_stale"])
-                    self.assertTrue(data["cache_refreshing"])
-                    self.assertEqual(data["trade_date"], "2026-11-12")
-                submit.assert_called_once()
-        finally:
-            market._REFRESHING.discard(key)
+    def test_cold_and_stale_endpoints_never_call_provider_or_schedule_work(self):
+        from app.api.routes import dashboard
 
-    def test_failed_background_refresh_backs_off_without_extending_evidence_age(self):
+        cache = InMemoryCacheBackend()
+        with patch.object(market, "get_cache_backend", return_value=cache), \
+             patch.object(market, "_http_session") as session, \
+             patch.object(market, "_load_cached") as load, \
+             patch.object(market.time, "time", return_value=1000):
+            for _ in range(2):
+                data = dashboard.get_index_overview()
+                self.assertEqual(len(data["indices"]), 3)
+                for item in data["indices"]:
+                    self.assertIsNone(item["quote"])
+                    self.assertEqual(item["series"]["status"], "unavailable")
+                    self.assertEqual(item["series"]["cache_state"], "missing")
+            self.assertEqual(dashboard.get_index_series("sh000001", "daily")["status"], "unavailable")
+            self.assertEqual(cache.diagnostics()["entries"], 0)
+            cache.set(market._CACHE_PREFIX + "quotes", {
+                "cached_at": 960, "payload": {"quotes": {"sh000001": {"trade_date": "2026-11-12"}}}
+            })
+            item = dashboard.get_index_overview()["indices"][0]
+            self.assertEqual(item["quote"]["trade_date"], "2026-11-12")
+            self.assertTrue(item["quote_cache_stale"])
+            self.assertFalse(item["quote_cache_refreshing"])
+            session.assert_not_called()
+            load.assert_not_called()
+
+    def test_failed_warm_refresh_backs_off_without_extending_evidence_age(self):
         clock = [1000]
         cache = InMemoryCacheBackend(clock=lambda: clock[0])
-        key = "dashboard:index-display:v1:test"
-        with patch.object(market, "get_cache_backend", return_value=cache), patch.object(market.time, "time", side_effect=lambda: clock[0]):
-            market._cached("test", lambda: {"status": "available", "trade_date": "2026-11-12"})
+        key = market._CACHE_PREFIX + "test"
+        with patch.object(market, "get_cache_backend", return_value=cache), \
+             patch.object(market.time, "time", side_effect=lambda: clock[0]):
+            market._load_cached(cache, key, lambda: {"status": "available", "trade_date": "2026-11-12"})
             clock[0] = 1040
             def unavailable():
                 raise requests.Timeout()
-            market._refresh_cached(cache, key, unavailable)
-            with patch.object(market._REFRESH_EXECUTOR, "submit") as submit:
-                result = market._cached("test", unavailable)
-                self.assertTrue(result["cache_stale"])
-                self.assertFalse(result["cache_refreshing"])
-                self.assertEqual(result["trade_date"], "2026-11-12")
-                submit.assert_not_called()
+            market._load_cached(cache, key, unavailable)
+            result = market._cached("test")
+            self.assertTrue(result["cache_stale"])
+            self.assertFalse(result["cache_refreshing"])
+            self.assertEqual(result["cache_state"], "failed")
+            self.assertEqual(result["trade_date"], "2026-11-12")
             self.assertEqual(cache.get(key)["cached_at"], 1000)
+            market._load_cached(cache, key, lambda: self.fail("backoff was ignored"))
             clock[0] = 1901
             self.assertIsNone(cache.get(key))
+            self.assertEqual(market._cached("test")["status"], "unavailable")
 
-    def test_successful_background_refresh_keeps_provider_clock_and_replaces_points(self):
+    def test_cache_reader_rejects_future_and_expired_cache_clock(self):
         cache = InMemoryCacheBackend()
-        key = "dashboard:index-display:v1:test"
-        with patch.object(market, "get_cache_backend", return_value=cache), patch.object(market.time, "time", return_value=1000):
-            market._cached("test", lambda: {"status": "available", "trade_date": "2026-11-12", "points": [1]})
-        with patch.object(market, "get_cache_backend", return_value=cache), patch.object(market.time, "time", return_value=1040):
-            market._refresh_cached(cache, key, lambda: {"status": "available", "trade_date": "2026-11-13", "points": [2]})
-            result = market._cached("test", lambda: self.fail("fresh result must be reused"))
-            self.assertEqual(result["trade_date"], "2026-11-13")
-            self.assertEqual(result["points"], [2])
-            self.assertFalse(result["cache_stale"])
+        with patch.object(market, "get_cache_backend", return_value=cache), \
+             patch.object(market.time, "time", return_value=1000):
+            for clock in [None, "bad", 1001, 100]:
+                cache.set(market._CACHE_PREFIX + "test", {"cached_at": clock, "payload": {"status": "available"}})
+                self.assertEqual(market._cached("test")["status"], "unavailable")
 
-    def test_cold_provider_failure_is_explicit(self):
-        with patch.object(market, "get_cache_backend", return_value=InMemoryCacheBackend()), patch.object(market, "_http_session") as session:
+    def test_serial_warmer_populates_seven_display_keys_and_reuses_fresh_entries(self):
+        cache = InMemoryCacheBackend()
+        def provider():
+            # A read during the provider call never waits for the warmer's lock.
+            self.assertTrue(market.index_overview()["indices"][0]["quote_cache_refreshing"])
+            return {"quotes": {"sh000001": {"trade_date": "2026-11-12"}}, "status": "available"}
+        with patch.object(market, "get_cache_backend", return_value=cache), \
+             patch.object(market, "_load_quotes", side_effect=provider) as quote, \
+             patch.object(market, "_load_series", return_value={"status": "available", "points": [2]}) as series:
+            status = market.warm_index_cache()
+            self.assertEqual(len(status), 7)
+            self.assertEqual(set(status.values()), {"available"})
+            self.assertEqual(market.warm_index_cache(), status)
+            item = market.index_overview()["indices"][0]
+            self.assertEqual(item["quote"]["trade_date"], "2026-11-12")
+            self.assertFalse(item["quote_cache_refreshing"])
+            self.assertEqual(market.index_series("sz399001", "daily")["points"], [2])
+            quote.assert_called_once()
+            self.assertEqual(series.call_count, 6)
+
+    def test_cold_provider_failure_is_explicit_and_bounded(self):
+        with patch.object(market, "get_cache_backend", return_value=InMemoryCacheBackend()), \
+             patch.object(market, "_http_session") as session:
             session.return_value.get.side_effect = requests.Timeout()
+            self.assertEqual(set(market.warm_index_cache().values()), {"failed"})
+            market.warm_index_cache()
             result = market.index_overview()
-            second = market.index_overview()
-            self.assertEqual(session.return_value.get.call_count, 4)
-            self.assertEqual(result, second)
-        self.assertEqual(len(result["indices"]), 3)
-        self.assertTrue(all(row["quote"] is None and row["series"]["status"] == "unavailable" for row in result["indices"]))
+            self.assertEqual(session.return_value.get.call_count, 7)
+        self.assertTrue(all(row["quote"] is None and row["series"]["cache_state"] == "failed"
+                            for row in result["indices"]))
 
 
 if __name__ == "__main__":

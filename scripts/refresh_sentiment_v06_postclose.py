@@ -6,7 +6,6 @@ The existing overnight updates remain as independent recovery paths.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import sys
 from datetime import date, datetime, time
@@ -17,12 +16,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.shared.db import mysql_conn
+from app.shared.db import mysql_read_conn
+from app.shared.file_lock import lock_until_close
 
 
 class DailyDependencyRepository:
     def calendar_day(self, day: date) -> dict:
-        with mysql_conn() as conn:
+        with mysql_read_conn() as conn:
             with conn.cursor() as cursor:
                 cursor.execute("""SELECT cal_date,is_open,source
                     FROM etf_rotation_trade_calendar
@@ -32,23 +32,76 @@ class DailyDependencyRepository:
     def coverage(self, day: date) -> dict:
         # Only this target partition, with the provider-supported SH/SZ universe.
         # Negative and zero net flow are valid; missing net flow is not zero.
-        with mysql_conn() as conn:
+        with mysql_read_conn() as conn:
             with conn.cursor() as cursor:
                 cursor.execute("""SELECT COUNT(*) AS expected_rows,
+                    COALESCE(SUM(k.open>0 AND k.close>0),0) AS daily_rows,
+                    COALESCE(SUM(f.turnover_rate IS NOT NULL AND f.total_mv>0),0) AS factor_rows,
+                    COALESCE(SUM(t.latest_close>0),0) AS technical_rows,
                     COALESCE(SUM(k.code IS NOT NULL AND k.open>0 AND k.close>0
+                        AND f.turnover_rate IS NOT NULL AND f.total_mv>0
+                        AND t.latest_close>0
                         AND m.net_mf_amount IS NOT NULL
                         AND c.cost_50pct>0 AND c.weight_avg>0
                         AND c.winner_rate BETWEEN 0 AND 100),0) AS covered_rows
                     FROM stock_basic b
                     LEFT JOIN daily_kline k ON k.code=b.code AND k.trade_date=%s
+                    LEFT JOIN factor_input_daily f ON f.code=b.code AND f.trade_date=%s
+                    LEFT JOIN stock_technical_feature_daily t ON t.code=b.code AND t.trade_date=%s
+                        AND t.source_trade_date=t.trade_date
                     LEFT JOIN stock_moneyflow_daily m ON m.code=b.code AND m.trade_date=%s
                     LEFT JOIN stock_chip_daily c ON c.code=b.code AND c.trade_date=%s
                     WHERE b.instrument_type='stock' AND COALESCE(b.is_delisted,0)=0
-                      AND (b.code LIKE 'sh.%%' OR b.code LIKE 'sz.%%')""", (day, day, day))
+                      AND (b.code LIKE 'sh.%%' OR b.code LIKE 'sz.%%')""", (day,) * 5)
                 return dict(cursor.fetchone() or {})
 
 
+def _repair_inputs(repo, day: date) -> dict:
+    """Explicit operator command only. Never roll over to another trade date."""
+    coverage = repo.coverage(day)
+    target = str(day)
+    expected = int(coverage.get('expected_rows') or 0)
+    if expected <= 0:
+        raise ValueError('stock universe missing; cannot repair daily inputs')
+
+    def missing(name):
+        return int(coverage.get(name + '_rows') or 0) * 100 < expected * 98
+
+    repaired = {}
+    if missing('daily'):
+        from app.data_ingestion.daily_kline_sync import DailyKlineSync
+        repaired['daily'] = DailyKlineSync().run(
+            start_date=target, end_date=target, limit=None, instrument_type='stock')
+        coverage = repo.coverage(day)
+        if missing('daily'):
+            raise ValueError('target-day stock daily coverage below 98% after repair')
+    if missing('factor'):
+        from app.data_ingestion.factor_input_history_sync import FactorInputHistorySync
+        sync = FactorInputHistorySync()
+        basic = sync.fetch_daily_basic_map(target)
+        # A partial daily_basic response must not overwrite a better partition.
+        stocks = sync.fetch_stock_codes()
+        target_codes = {code.split('.')[-1] for code in stocks if code.startswith(('sh.', 'sz.'))}
+        valid = sum(row.get('turnover_rate') is not None and (row.get('total_mv') or 0) > 0
+                    for code, row in basic.items() if code in target_codes)
+        if valid * 100 < expected * 98:
+            raise ValueError('target-day daily_basic coverage below 98%; not writing factors')
+        repaired['factor'] = sync.run(start_date=target, end_date=target,
+                                      trade_dates_override=[target], daily_basic_maps={target: basic})
+        coverage = repo.coverage(day)
+        if missing('factor'):
+            raise ValueError('target-day factor coverage below 98% after repair')
+    if 'daily' in repaired or missing('technical'):
+        from app.stock_selection.technical_feature_daily import TechnicalFeatureDailyRefreshService
+        repaired['technical'] = TechnicalFeatureDailyRefreshService().refresh(target)
+        coverage = repo.coverage(day)
+        if missing('technical'):
+            raise ValueError('target-day technical coverage below 98% after repair')
+    return repaired
+
+
 def refresh_postclose(*, now: datetime | None = None, dry_run: bool = False,
+                      repair_inputs: bool = False,
                       repository=None, moneyflow_factory=None, chip_factory=None,
                       materializer_factory=None) -> dict:
     current = now or datetime.now(ZoneInfo('Asia/Shanghai'))
@@ -78,7 +131,7 @@ def refresh_postclose(*, now: datetime | None = None, dry_run: bool = False,
     if materializer_factory is None:
         from app.backtest.sentiment_evidence import archiving_materializer
         materializer_factory = archiving_materializer
-    dependencies = {}
+    dependencies = _repair_inputs(repo, day) if repair_inputs else {}
     for name, factory in [('moneyflow', moneyflow_factory), ('chip', chip_factory)]:
         result = factory().run(str(day), str(day), pause_seconds=0)
         dependencies[name] = result
@@ -107,32 +160,35 @@ def refresh_postclose(*, now: datetime | None = None, dry_run: bool = False,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--repair-inputs', action='store_true',
+                        help='repair missing same-day stock daily, factor and technical data first')
     args = parser.parse_args()
+    if args.dry_run:
+        print(json.dumps(refresh_postclose(dry_run=True), ensure_ascii=False, default=str))
+        return 0
     from app.display_cache.events import TaskRunLogger
     task_name = 'sentiment_v06_postclose_refresh'
     run_id = f'{task_name}_{datetime.now():%Y%m%d_%H%M%S_%f}'
     logger = TaskRunLogger()
+    (PROJECT_ROOT / 'logs').mkdir(exist_ok=True)
     # The lock is local and never held while waiting for another process.
     with (PROJECT_ROOT / 'logs' / '.sentiment_v06_postclose.lock').open('a') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_until_close(lock, blocking=False)
         except BlockingIOError:
             print(json.dumps({'status': 'skipped', 'reason': 'refresh_already_running'}))
             return 0
-        if not args.dry_run:
-            logger.start(task_name, run_id, {'strategy_id': 'a_share_sentiment_v06'})
+        logger.start(task_name, run_id, {'strategy_id': 'a_share_sentiment_v06', 'repair_inputs': args.repair_inputs})
         try:
-            result = refresh_postclose(dry_run=args.dry_run)
-            if not args.dry_run:
-                archive_warning = result.get('snapshot', {}).get('evidence_archive', {}).get('status') == 'warning'
-                message = result['status'] + (' 证据封存告警' if archive_warning else '')
-                logger.finish(task_name, run_id, 'success', message, result)
+            result = refresh_postclose(repair_inputs=args.repair_inputs)
+            archive_warning = result.get('snapshot', {}).get('evidence_archive', {}).get('status') == 'warning'
+            message = result['status'] + (' 证据封存告警' if archive_warning else '')
+            logger.finish(task_name, run_id, 'success', message, result)
             print(json.dumps(result, ensure_ascii=False, default=str))
             return 0
         except Exception as exc:
-            if not args.dry_run:
-                logger.finish(task_name, run_id, 'failed', str(exc)[:500],
-                              {'error_code': type(exc).__name__})
+            logger.finish(task_name, run_id, 'failed', str(exc)[:500],
+                          {'error_code': type(exc).__name__})
             print(json.dumps({'status': 'failed', 'error': str(exc)[:1000]}, ensure_ascii=False),
                   file=sys.stderr)
             return 1

@@ -62,6 +62,11 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(after.target_trade_days, 0)
         self.assertNotEqual(before.campaign_id, after.campaign_id)
         self.assertEqual(after.candidate_strategy_version, before.candidate_strategy_version)
+        updated = discover_automatic_observation_policies(StrategyLoader(), today=date(2026, 12, 14))[0]
+        self.assertEqual(after.campaign_epoch, 'opening_window_v2_20261113')
+        self.assertNotEqual(updated.campaign_id, after.campaign_id)
+        self.assertEqual(updated.start_on, date(2026, 12, 14))
+        self.assertEqual(updated.target_trade_days, 0)
 
 
 class AdjustmentTests(unittest.TestCase):

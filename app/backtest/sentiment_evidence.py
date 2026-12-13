@@ -1,7 +1,6 @@
 """Bounded, local immutable evidence, separate from frozen research protocols."""
 from __future__ import annotations
 
-import fcntl
 import gzip
 import json
 import os
@@ -10,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.backtest.sentiment_replay import canonical, digest
+from app.shared.file_lock import lock_until_close
 
 
 DEFAULT_ARCHIVE = Path(__file__).resolve().parents[2] / "logs" / "sentiment-evidence"
@@ -59,7 +59,7 @@ class EvidenceArchive:
         compressed = gzip.compress(raw, compresslevel=1, mtime=0)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (self.directory / ".archive.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_until_close(lock)
             if path.exists():
                 self.load(kind, identity)
                 return {"kind": kind, "sha256": identity, "bytes": path.stat().st_size,
@@ -76,11 +76,12 @@ class EvidenceArchive:
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.link(temp, path)
-                directory_fd = os.open(self.directory, os.O_DIRECTORY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+                if hasattr(os, "O_DIRECTORY"):
+                    directory_fd = os.open(self.directory, os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
             finally:
                 temp.unlink(missing_ok=True)
         return {"kind": kind, "sha256": identity, "bytes": len(compressed), "reused": False}

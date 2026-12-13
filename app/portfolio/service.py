@@ -283,45 +283,6 @@ def _technical_summary(rows: list[dict[str, Any]], current_price: float | None) 
     }
 
 
-def _fetch_etf_history(code: str, days: int = 120) -> list[dict[str, Any]]:
-    digits = "".join(ch for ch in str(code or "") if ch.isdigit())
-    if len(digits) != 6:
-        return []
-    try:
-        import akshare as ak
-
-        end_date = datetime.now().strftime("%Y%m%d")
-        start_date = (datetime.now() - timedelta(days=days * 2)).strftime("%Y%m%d")
-        df = ak.fund_etf_hist_em(
-            symbol=digits,
-            period="daily",
-            start_date=start_date,
-            end_date=end_date,
-            adjust="",
-        )
-    except Exception:
-        return []
-    if df is None or getattr(df, "empty", True):
-        return []
-
-    rows: list[dict[str, Any]] = []
-    for _, raw in df.tail(days).iterrows():
-        rows.append(
-            {
-                "trade_date": str(raw.get("日期")) if raw.get("日期") is not None else None,
-                "open": _to_float(raw.get("开盘")),
-                "high": _to_float(raw.get("最高")),
-                "low": _to_float(raw.get("最低")),
-                "close": _to_float(raw.get("收盘")),
-                "volume": _to_float(raw.get("成交量")),
-                "amount": _to_float(raw.get("成交额")),
-                "pct_chg": _to_float(raw.get("涨跌幅")),
-                "change_amount": _to_float(raw.get("涨跌额")),
-            }
-        )
-    return [row for row in rows if row.get("close") is not None]
-
-
 def _support_strength_label(score: float | None) -> str:
     if score is None:
         return "待确认"
@@ -1411,28 +1372,8 @@ class PortfolioService:
         moneyflow = context.get("moneyflow") or {}
         chip = context.get("chip") or {}
 
-        if (
-            basic.get("instrument_type") == "etf"
-            and not history
-            and os.getenv("PORTFOLIO_ENABLE_SYNC_ETF_HISTORY_FALLBACK") == "1"
-        ):
-            history = _fetch_etf_history(code)
-            if history and not quote:
-                latest = history[-1]
-                quote = {
-                    "latest_price": latest.get("close"),
-                    "pct_chg": latest.get("pct_chg"),
-                    "change_amount": latest.get("change_amount"),
-                    "pre_close": history[-2].get("close") if len(history) >= 2 else None,
-                    "open_price": latest.get("open"),
-                    "high_price": latest.get("high"),
-                    "low_price": latest.get("low"),
-                    "amount": latest.get("amount"),
-                    "trade_date": latest.get("trade_date"),
-                    "quote_time": None,
-                    "source": "akshare_fund_etf_hist_em",
-                }
-
+        # ETF sync belongs to the quote job. Missing data is not permission
+        # for a portfolio reader to block on an external provider.
         cost = _to_float(row.get("cost_price"))
         quantity = int(row.get("quantity") or 0)
         latest_price = _to_float(quote.get("latest_price"))
@@ -1441,6 +1382,9 @@ class PortfolioService:
             latest_daily = history[-1] if history else None
             latest_price = _to_float(latest_daily.get("close")) if latest_daily else None
             quote_from_daily_close = latest_price is not None and latest_price > 0
+            if not quote_from_daily_close:
+                latest_price = None
+            quote = {}  # Do not attach an invalid quote clock to a daily mark.
         cost_amount = cost * quantity if cost is not None else None
         market_value = latest_price * quantity if latest_price is not None else None
         pnl_amount = (market_value - cost_amount) if market_value is not None and cost_amount is not None else None
@@ -1632,13 +1576,9 @@ class PortfolioService:
                 item["discipline_alerts"] = _build_discipline_alerts(item, item["ai_review"])
                 continue
             stale_reason = self._advice_stale_reason(item, row)
-            if stale_reason and row.get("status") == "succeeded":
-                expires_dt = _parse_datetime(row.get("expires_at"))
-                if not expires_dt or expires_dt > datetime.now():
-                    self._expire_advice_run(int(row["id"]), stale_reason)
-                    row["expires_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    row["error_message"] = stale_reason
-            item["ai_review"] = self._review_from_run(row)
+            # Read-time invalidation is only a projection. The refresh command
+            # rechecks the same inputs before reusing or expiring an advice run.
+            item["ai_review"] = self._review_from_run(row, stale_reason=stale_reason)
             item["discipline_alerts"] = _build_discipline_alerts(item, item["ai_review"])
 
     def _attach_advice_outcomes(self, positions: list[dict[str, Any]]) -> None:
@@ -1703,7 +1643,7 @@ class PortfolioService:
             "miss_count": len([label for label in labels if label == "miss"]),
         }
 
-    def _review_from_run(self, row: dict[str, Any]) -> dict[str, Any]:
+    def _review_from_run(self, row: dict[str, Any], *, stale_reason: str | None = None) -> dict[str, Any]:
         status = row.get("status")
         parsed = _json_loads(row.get("parsed_review_json")) or {}
         expires_at = str(row.get("expires_at")) if row.get("expires_at") else None
@@ -1722,13 +1662,13 @@ class PortfolioService:
         }
         if status == "succeeded":
             expires_dt = _parse_datetime(row.get("expires_at"))
-            if expires_dt and expires_dt <= datetime.now():
+            if stale_reason or (expires_dt and expires_dt <= datetime.now()):
                 return {
                     **base,
                     "status": "expired",
                     "source": "cache",
                     "summary": str(parsed.get("summary") or "")[:160],
-                    "message": row.get("error_message") or "AI 持仓建议已过期，可点击刷新分析。",
+                    "message": row.get("error_message") or stale_reason or "AI 持仓建议已过期，可点击刷新分析。",
                 }
             return {
                 **base,
@@ -1868,9 +1808,12 @@ critical_exit / reduce / hold_watch / add_allowed / no_action / data_insufficien
 
     def _summary(self, positions: list[dict[str, Any]]) -> dict[str, Any]:
         active = [item for item in positions if item.get("is_active")]
-        cost_amount = sum(float(item.get("cost_amount") or 0) for item in active)
-        market_value = sum(float(item.get("market_value") or 0) for item in active)
-        pnl_amount = market_value - cost_amount if cost_amount or market_value else 0.0
+        # Partial marking of a funded position must not masquerade as a loss.
+        missing_price_count = sum(item.get("market_value") is None for item in active)
+        cost_amount = (sum(float(item["cost_amount"]) for item in active)
+                       if all(item.get("cost_amount") is not None for item in active) else None)
+        market_value = None if missing_price_count else sum(float(item["market_value"]) for item in active)
+        pnl_amount = market_value - cost_amount if market_value is not None and cost_amount is not None else None
         actions = [((item.get("trade_plan") or {}).get("action") or "watch") for item in active]
         alerts = [alert for item in active for alert in (item.get("discipline_alerts") or [])]
         risk_count = len([action for action in actions if action in {"stop_loss", "reduce"}])
@@ -1878,6 +1821,7 @@ critical_exit / reduce / hold_watch / add_allowed / no_action / data_insufficien
         add_watch_count = len([action for action in actions if action == "add_watch"])
         return {
             "count": len(active),
+            "missing_price_count": missing_price_count,
             "cost_amount": _round(cost_amount),
             "market_value": _round(market_value),
             "pnl_amount": _round(pnl_amount),

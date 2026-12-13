@@ -45,6 +45,11 @@ def _usable(backend) -> bool:
     )
 
 
+def projection_cache_usable() -> bool:
+    """A process-local Redis fallback cannot verify SQL revision tokens."""
+    return _usable(get_cache_backend())
+
+
 def revisions(name: str) -> dict:
     backend = get_cache_backend()
     return {scope: backend.get(f'{PREFIX}:revision:{scope}') for scope in SCOPES[name]}
@@ -216,9 +221,15 @@ class DisplayWarmer:
         while not self.stop_event.is_set():
             try:
                 # Cross-process suppression for future multiple API workers.
-                with lease('warm-cycle') as owns:
+                backend = get_cache_backend()
+                with lease('warm-cycle', backend=backend) as owns:
                     if owns():
                         warm_cycle()
+                    elif backend.diagnostics().get('fallback_active') and getattr(backend, 'fallback', None) is not None:
+                        # Index displays depend on provider timestamps, not DB
+                        # revisions. Warm only this process's bounded fallback.
+                        from app.dashboard.index_market import warm_index_cache
+                        warm_index_cache(cache=backend.fallback)
             except Exception as exc:
                 logger.warning('display warmer unavailable error=%s', type(exc).__name__)
             self.stop_event.wait(5)

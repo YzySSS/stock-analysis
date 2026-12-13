@@ -55,7 +55,16 @@ class SelectionSaveAsyncEnrichmentTests(unittest.TestCase):
         )
         service.require_runtime_ready = Mock(return_value={"runtime_ready": True})
 
-        with patch("app.strategies.service.StockSelector", return_value=selector), patch(
+        recorded = {
+            "status": "success", "run_id": "source-run", "strategy_id": "a_share_sentiment",
+            "request_json": {"strategy_version": "0.4.4"},
+            "result_json": {"run_id": "source-run", "results": [
+                {"code": "sh.600000", "trade_date": "2026-07-21", "close": 11},
+            ]},
+        }
+        with patch("app.strategies.service.SelectionRepository.get_run", return_value=recorded), patch(
+            "app.strategies.service.StockSelector", return_value=selector
+        ), patch(
             "app.data_ingestion.intraday_bar_sync.get_or_fetch_intraday_bars"
         ) as fetch_bars:
             result = service.save_strategy_result(

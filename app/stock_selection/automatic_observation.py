@@ -263,9 +263,13 @@ def discover_automatic_observation_policies(
         )
     continuous = defaults.get('continuous') or {}
     if continuous.get('enabled') and today >= date.fromisoformat(str(continuous['start_on'])):
+        # Dated revisions keep previously issued campaign IDs reproducible.
+        revisions = [continuous, *(continuous.get('revisions') or [])]
+        effective = max((rev for rev in revisions if date.fromisoformat(str(rev['start_on'])) <= today),
+                        key=lambda rev: date.fromisoformat(str(rev['start_on'])))
         policies = [replace(
-            policy, start_on=date.fromisoformat(str(continuous['start_on'])),
-            target_trade_days=0, campaign_epoch=str(continuous['epoch']),
+            policy, start_on=date.fromisoformat(str(effective['start_on'])),
+            target_trade_days=0, campaign_epoch=str(effective['epoch']),
         ) for policy in policies]
     return policies
 

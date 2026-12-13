@@ -6,7 +6,6 @@ the UI must not synthesize paths from a quote or reuse another index's series.
 from __future__ import annotations
 
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor
 import math
 import re
 import threading
@@ -21,8 +20,7 @@ INDICES = {"sh000001": "上证指数", "sz399001": "深证成指", "sz399006": "
 _LOCK = threading.Lock()
 _REFRESH_LOCK = threading.Lock()
 _REFRESHING: set[str] = set()
-# At most seven allowlisted display keys; one worker refreshes them serially.
-_REFRESH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="index-display")
+_CACHE_PREFIX = "dashboard:index-display:v1:"
 _HTTP_LOCAL = threading.local()
 _FRESH_SECONDS = 30
 _STALE_SECONDS = 900
@@ -125,73 +123,67 @@ def parse_series(payload: dict, symbol: str, period: str) -> dict[str, Any]:
             "volume_unit": "provider_native", "status": "available"}
 
 
+def _retained(cache, key: str, now: float) -> dict | None:
+    entry = cache.get(key)
+    if not isinstance(entry, dict) or not isinstance(entry.get("payload"), dict):
+        return None
+    stamp = _number(entry.get("cached_at"))
+    if stamp is None or not 0 <= now - stamp < _STALE_SECONDS:
+        return None
+    return entry
+
+
 def _load_cached(cache, key: str, load: Callable[[], dict]) -> dict:
+    """Provider I/O is exclusive to the lifecycle warmer, never an HTTP reader."""
     from app.display_cache.service import lease
     with _LOCK, lease('index:' + key, backend=cache) as owns:
-        # Double-check after waiting for the local/provider lane.
-
-        cached = cache.get(key)
         now = time.time()
-        if isinstance(cached, dict) and now < cached.get("refresh_after", cached.get("cached_at", 0) + _FRESH_SECONDS):
+        cached = _retained(cache, key, now)
+        if cached and now < (_number(cached.get("refresh_after")) or 0):
             return cached
         if not owns():
-            # Another process is publishing. Never extend old evidence here.
-            if isinstance(cached, dict) and now - cached.get('cached_at', 0) < _STALE_SECONDS:
-                return cached
-            # Redis is optional; cold requests can still fetch live evidence.
+            return {"deferred": True}
+        with _REFRESH_LOCK:
+            _REFRESHING.add(key)
         try:
             payload = load()
             now = time.time()
             result = {"payload": payload, "cached_at": now, "refresh_after": now + _FRESH_SECONDS}
-            if owns():
-                cache.set(key, result, ttl_seconds=_STALE_SECONDS)
+            if not owns() or not cache.set(key, result, ttl_seconds=_STALE_SECONDS):
+                return {"deferred": True}
             return result
         except (requests.RequestException, ValueError, TypeError, KeyError, IndexError):
             now = time.time()
-            if isinstance(cached, dict) and now - cached.get("cached_at", 0) < _STALE_SECONDS:
+            if cached and 0 <= now - float(cached["cached_at"]) < _STALE_SECONDS:
                 # Back off after a failed refresh, without extending the life of
                 # old provider evidence beyond its original 15-minute bound.
                 result = dict(cached, refresh_after=now + _FRESH_SECONDS, refresh_failed=True)
                 if owns():
-                    cache.set(key, result, ttl_seconds=_STALE_SECONDS - (now - cached["cached_at"]))
+                    cache.set(key, result, ttl_seconds=_STALE_SECONDS - (now - float(cached["cached_at"])))
                 return result
             result = {"payload": {"status": "unavailable"}, "cached_at": now,
                       "refresh_after": now + _FRESH_SECONDS, "refresh_failed": True}
             if owns():
                 cache.set(key, result, ttl_seconds=_FRESH_SECONDS)
             return result
-
-
-def _refresh_cached(cache, key: str, load: Callable[[], dict]) -> None:
-    try:
-        _load_cached(cache, key, load)
-    finally:
-        with _REFRESH_LOCK:
-            _REFRESHING.discard(key)
-
-
-def _cached(key: str, load: Callable[[], dict]) -> dict:
-    cache = get_cache_backend()
-    key = "dashboard:index-display:v1:" + key
-    cached = cache.get(key)
-    now = time.time()
-    if isinstance(cached, dict) and now - cached.get("cached_at", 0) < _STALE_SECONDS:
-        stale = now - cached["cached_at"] >= _FRESH_SECONDS
-        refreshing = False
-        if now >= cached.get("refresh_after", cached["cached_at"] + _FRESH_SECONDS):
+        finally:
             with _REFRESH_LOCK:
-                if key not in _REFRESHING:
-                    _REFRESHING.add(key)
-                    try:
-                        _REFRESH_EXECUTOR.submit(_refresh_cached, cache, key, load)
-                    except RuntimeError:
-                        _REFRESHING.discard(key)
-                refreshing = key in _REFRESHING
-        return dict(cached["payload"], cache_stale=stale, cache_refreshing=refreshing)
-    # Only a genuinely cold key waits for the provider. Expired-but-retained
-    # display data returns immediately, with its original provider date intact.
-    result = _load_cached(cache, key, load)
-    return dict(result["payload"], cache_stale=False, cache_refreshing=False)
+                _REFRESHING.discard(key)
+
+
+def _cached(key: str) -> dict:
+    """Read only. Cold reads and expired evidence never hold the provider lock."""
+    key = _CACHE_PREFIX + key
+    now = time.time()
+    cached = _retained(get_cache_backend(), key, now)
+    with _REFRESH_LOCK:
+        refreshing = key in _REFRESHING
+    if cached is None:
+        return {"status": "unavailable", "cache_state": "missing",
+                "cache_stale": False, "cache_refreshing": refreshing}
+    stale = now - float(cached["cached_at"]) >= _FRESH_SECONDS
+    state = "failed" if cached.get("refresh_failed") else "stale" if stale else "fresh"
+    return dict(cached["payload"], cache_stale=stale, cache_refreshing=refreshing, cache_state=state)
 
 
 def _load_series(symbol: str, period: str) -> dict:
@@ -212,10 +204,10 @@ def _load_quotes() -> dict:
     return {'quotes': quotes, 'status': 'available'}
 
 
-def warm_index_cache() -> dict:
+def warm_index_cache(*, cache=None) -> dict:
     """Prewarm exactly seven keys synchronously in the one warmer lane."""
     global _WARM_CURSOR
-    cache = get_cache_backend()
+    cache = cache if cache is not None else get_cache_backend()
     result = {}
     keys = [('quotes', _load_quotes)] + [
         (f'{symbol}:{period}', lambda s=symbol, p=period: _load_series(s, p))
@@ -228,8 +220,8 @@ def warm_index_cache() -> dict:
         n = _WARM_CURSOR % len(keys)
         _WARM_CURSOR += 1
         key, load = keys[n]
-        value = _load_cached(cache, 'dashboard:index-display:v1:' + key, load)
-        result[key] = 'failed' if value.get('refresh_failed') else 'available'
+        value = _load_cached(cache, _CACHE_PREFIX + key, load)
+        result[key] = 'deferred' if value.get('deferred') else 'failed' if value.get('refresh_failed') else 'available'
         if time.monotonic() - started >= 8:
             result['remaining'] = 'deferred_to_next_cycle'
             break
@@ -239,16 +231,17 @@ def warm_index_cache() -> dict:
 def index_series(symbol: str, period: str) -> dict:
     if symbol not in INDICES or period not in ('minute', 'daily'):
         raise ValueError('unsupported index or period')
-    return dict(_cached(f'{symbol}:{period}', lambda: _load_series(symbol, period)),
+    return dict(_cached(f'{symbol}:{period}'),
                 symbol=symbol, name=INDICES[symbol], period=period)
 
 
 def index_overview() -> dict:
-    quotes = _cached('quotes', _load_quotes)
+    quotes = _cached('quotes')
     items = []
     for symbol, name in INDICES.items():
         quote = (quotes.get('quotes') or {}).get(symbol)
         items.append({'symbol': symbol, 'name': name, 'quote': quote,
+                      'quote_cache_state': quotes['cache_state'],
                       'quote_cache_stale': quotes.get('cache_stale', False),
                       'quote_cache_refreshing': quotes.get('cache_refreshing', False),
                       'series': index_series(symbol, 'minute')})

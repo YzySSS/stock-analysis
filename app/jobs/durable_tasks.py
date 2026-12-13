@@ -26,11 +26,13 @@ ConnectionFactory = Callable[..., AbstractContextManager]
 INTRADAY_REFRESH_JOB = "intraday_refresh"
 SELECTION_INTRADAY_ENRICHMENT_JOB = "selection_intraday_enrichment"
 TRACKING_DEEP_REVIEW_JOB = "tracking_deep_review"
+RESEARCH_REVIEW_JOB = "research_signal_review"
 SUPPORTED_JOB_TYPES = frozenset(
     {
         INTRADAY_REFRESH_JOB,
         SELECTION_INTRADAY_ENRICHMENT_JOB,
         TRACKING_DEEP_REVIEW_JOB,
+        RESEARCH_REVIEW_JOB,
     }
 )
 
@@ -480,7 +482,10 @@ class DurableTaskService:
             )
             if not self.repository.finish_success(task_id, worker_id, result):
                 raise RuntimeError("durable task lost worker ownership before success persistence")
-            self._log_finish(task_id, job_type, "success", metadata=result)
+            metadata = result
+            if job_type == RESEARCH_REVIEW_JOB:
+                metadata = {"artifact_id": result["artifact_id"], "protocol_version": result["protocol_version"]}
+            self._log_finish(task_id, job_type, "success", metadata=metadata)
             return "success"
         except Exception as exc:
             safe_message = sanitize_error_message(exc)
@@ -536,6 +541,10 @@ class DurableTaskService:
         worker_id: str,
     ) -> dict[str, Any]:
         try:
+            if job_type == RESEARCH_REVIEW_JOB:
+                from app.research.reviews import execute_review
+
+                return execute_review(payload)
             if job_type in {INTRADAY_REFRESH_JOB, SELECTION_INTRADAY_ENRICHMENT_JOB}:
                 validated: BaseModel = _IntradayTaskPayload.model_validate(payload)
             elif job_type == TRACKING_DEEP_REVIEW_JOB:

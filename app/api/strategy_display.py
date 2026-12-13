@@ -15,7 +15,7 @@ from app.shared.instrument_policy import (
     STOCK_INSTRUMENT_TYPE,
 )
 from app.stock_selection.dataset_scope import required_dataset_code_prefixes, sql_code_prefix_filter
-from app.strategies.capability import StrategyCapabilityService
+from app.strategies.capability import LATEST_PUBLISHED_SQL, StrategyCapabilityService
 
 def get_display_dataset_snapshot() -> Dict[str, Any]:
     from app.display_cache.service import get
@@ -111,28 +111,7 @@ def _query_display_dataset_snapshot() -> Dict[str, Any]:
             else:
                 counts["sector_opinion_rows"] = 0
 
-            cursor.execute(
-                """
-                SELECT
-                    manifest.snapshot_id,
-                    manifest.strategy_id,
-                    manifest.strategy_version,
-                    manifest.trade_date,
-                    manifest.decision_as_of,
-                    manifest.candidate_count,
-                    manifest.coverage_ratio,
-                    manifest.published_at
-                FROM sentiment_candidate_snapshot_manifest manifest
-                INNER JOIN (
-                    SELECT strategy_id, strategy_version, MAX(id) AS latest_id
-                    FROM sentiment_candidate_snapshot_manifest
-                    WHERE status='ready'
-                      AND quality_status='passed'
-                      AND published_at IS NOT NULL
-                    GROUP BY strategy_id, strategy_version
-                ) latest ON latest.latest_id=manifest.id
-                """
-            )
+            cursor.execute(LATEST_PUBLISHED_SQL)
             strategy_snapshot_rows = cursor.fetchall() or []
 
     reference_trade_date = row.get("reference_trade_date")

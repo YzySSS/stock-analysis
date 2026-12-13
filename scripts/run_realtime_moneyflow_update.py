@@ -18,10 +18,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from app.shared.db import mysql_conn
 from app.shared.mysql_lock import acquire_mysql_advisory_lock, release_mysql_advisory_lock
 from app.display_cache.events import TaskRunLogger
+from app.data_ingestion.providers.adapters.local import FLOW as SOURCE
+from app.data_ingestion.providers.executor import failure_reason
+from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
 
 TASK_NAME = "stock_realtime_moneyflow_update"
 LOCK_NAME = "stock_realtime_moneyflow_update_lock"
-SOURCE = "akshare_ths_stock_fund_flow_individual"
 SOURCE_UNIT = "元"
 
 
@@ -40,6 +42,8 @@ class RealtimeMoneyflowRow:
     outflow_amount: float | None
     net_amount: float | None
     amount: float | None
+    received_at: datetime
+    provider_observed_at: datetime | None = None
 
 
 def is_trading_time(now: datetime) -> bool:
@@ -100,15 +104,25 @@ def parse_number(value: Any) -> float | None:
     return None if math.isnan(number) or math.isinf(number) else number
 
 
-def fetch_rows(now: datetime) -> list[RealtimeMoneyflowRow]:
+def _fetch_frame():
     import akshare as ak
 
     try:
         df = ak.stock_fund_flow_individual(symbol="即时")
     except Exception as exc:
-        raise RuntimeError(f"realtime moneyflow source unavailable: {type(exc).__name__}: {str(exc)[:300]}") from exc
+        raise RuntimeError(f"realtime moneyflow source unavailable: {failure_reason(exc)}") from None
+    received_at = datetime.now()
     if df is None or getattr(df, "empty", False):
         raise RuntimeError("realtime moneyflow source returned an empty response")
+    return df, received_at
+
+
+def fetch_rows(now: datetime) -> list[RealtimeMoneyflowRow]:
+    df, received_at = _fetch_frame()
+    return convert_rows(df, now, received_at)
+
+
+def convert_rows(df, now: datetime, received_at: datetime) -> list[RealtimeMoneyflowRow]:
     quote_time = now.strftime("%Y-%m-%d %H:%M:%S")
     quote_minute = minute_floor(now).strftime("%Y-%m-%d %H:%M:%S")
     trade_date = now.date().isoformat()
@@ -133,14 +147,17 @@ def fetch_rows(now: datetime) -> list[RealtimeMoneyflowRow]:
                 outflow_amount=parse_number(item.get("流出资金")),
                 net_amount=parse_number(item.get("净额")),
                 amount=parse_number(item.get("成交额")),
+                # THS 即时 provides no verified provider timestamp. quote_time
+                # remains the historical request clock for display consumers.
+                received_at=received_at,
             )
         )
     return rows
 
 
-def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int) -> dict:
+def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id: str) -> dict:
     if not rows:
-        return {"snapshot_rows": 0, "intraday_rows": 0, "deleted_stale_snapshot_rows": 0, "deleted_old_rows": 0}
+        raise ValueError("empty moneyflow batch; previous snapshot retained")
 
     current_trade_date = max(row.trade_date for row in rows)
 
@@ -160,6 +177,9 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int) -> dict:
             r.amount,
             SOURCE,
             SOURCE_UNIT,
+            batch_id,
+            r.received_at,
+            r.provider_observed_at,
         )
         for r in rows
     ]
@@ -180,15 +200,20 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int) -> dict:
             r.amount,
             SOURCE,
             SOURCE_UNIT,
+            batch_id,
+            r.received_at,
+            r.provider_observed_at,
         )
         for r in rows
     ]
     snapshot_sql = """
     INSERT INTO stock_realtime_moneyflow_snapshot (
         code, source_code, name, trade_date, quote_time, latest_price, pct_chg, turnover_rate,
-        inflow_amount, outflow_amount, net_amount, amount, source, source_unit
-    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        inflow_amount, outflow_amount, net_amount, amount, source, source_unit,
+        batch_id, received_at, provider_observed_at
+    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
     ON DUPLICATE KEY UPDATE
+        batch_id=VALUES(batch_id), received_at=VALUES(received_at), provider_observed_at=VALUES(provider_observed_at),
         source_code=VALUES(source_code), name=VALUES(name), trade_date=VALUES(trade_date), quote_time=VALUES(quote_time),
         latest_price=VALUES(latest_price), pct_chg=VALUES(pct_chg), turnover_rate=VALUES(turnover_rate),
         inflow_amount=VALUES(inflow_amount), outflow_amount=VALUES(outflow_amount), net_amount=VALUES(net_amount),
@@ -197,9 +222,11 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int) -> dict:
     intraday_sql = """
     INSERT INTO stock_realtime_moneyflow_intraday (
         code, source_code, name, trade_date, quote_time, quote_minute, latest_price, pct_chg, turnover_rate,
-        inflow_amount, outflow_amount, net_amount, amount, source, source_unit
-    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        inflow_amount, outflow_amount, net_amount, amount, source, source_unit,
+        batch_id, received_at, provider_observed_at
+    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
     ON DUPLICATE KEY UPDATE
+        batch_id=VALUES(batch_id), received_at=VALUES(received_at), provider_observed_at=VALUES(provider_observed_at),
         source_code=VALUES(source_code), name=VALUES(name), quote_time=VALUES(quote_time), latest_price=VALUES(latest_price),
         pct_chg=VALUES(pct_chg), turnover_rate=VALUES(turnover_rate), inflow_amount=VALUES(inflow_amount),
         outflow_amount=VALUES(outflow_amount), net_amount=VALUES(net_amount), amount=VALUES(amount),
@@ -239,13 +266,20 @@ def main() -> None:
         print(json.dumps({"status": "skipped", "reason": "previous_run_still_running"}, ensure_ascii=False))
         return
 
-    run_id = f"stock_realtime_moneyflow_{now.strftime('%Y%m%d_%H%M%S')}"
+    run_id = f"stock_realtime_moneyflow_{now.strftime('%Y%m%d_%H%M%S_%f')}"
     logger = TaskRunLogger()
     started = time.time()
     try:
         logger.start(TASK_NAME, run_id, {"retention_days": args.retention_days})
-        rows = fetch_rows(datetime.now())
-        db_result = save_rows(rows, retention_days=args.retention_days)
+        mode = routing("moneyflow")
+        requested_at = datetime.now()
+        df, received_at = _fetch_frame()
+        rows, audit = route_frame(
+            provider=SOURCE, batch_id=run_id, frame=df, mode=mode,
+            requested_at=requested_at, received_at=received_at, storage_type=RealtimeMoneyflowRow,
+            legacy_rows=convert_rows(df, requested_at, received_at) if mode != "standard" else None,
+        )
+        db_result = save_rows(rows, retention_days=args.retention_days, batch_id=run_id)
         elapsed = round(time.time() - started, 2)
         payload = {
             "run_id": run_id,
@@ -253,12 +287,18 @@ def main() -> None:
             "rows": len(rows),
             "elapsed_seconds": elapsed,
             "latest_quote_time": max((row.quote_time for row in rows), default=None),
+            "quote_time_basis": "collector_request_time",
+            "received_at": rows[0].received_at.isoformat(),
+            "provider_time_verified": False,
+            "source_audit": audit,
             **db_result,
         }
         logger.finish(TASK_NAME, run_id, "success", f"stock realtime moneyflow updated, rows={len(rows)}, elapsed={elapsed}s", payload)
         print(json.dumps(payload, ensure_ascii=False))
     except Exception as exc:
         payload = {"run_id": run_id, "status": "failed", "error_type": type(exc).__name__, "error": str(exc)[:500]}
+        if isinstance(exc, RejectedBatch):
+            payload["source_audit"] = exc.audit
         logger.finish(TASK_NAME, run_id, "failed", str(exc)[:500], payload)
         print(json.dumps(payload, ensure_ascii=False))
         raise

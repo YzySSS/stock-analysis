@@ -418,6 +418,16 @@ class SentimentSnapshotRepositoryTests(unittest.TestCase):
         ]
         self.assertEqual(row_selects, [("sentiment-snapshot-2",)])
 
+    def test_as_of_reads_exclude_later_publications_and_inverted_clocks(self):
+        for name in ("latest_complete_manifest", "latest_complete_snapshot"):
+            cursor = RecordingCursor(fetchone_results=[None])
+            repository = SentimentCandidateSnapshotRepository(RecordingFactory(cursor))
+            self.assertIsNone(getattr(repository, name)(decision_as_of="2026-07-21T03:00:00+00:00"))
+            sql, args = cursor.execute_calls[0]
+            self.assertIn("decision_as_of <= published_at", sql)
+            self.assertIn("published_at<=%s", sql)
+            self.assertEqual(args, [datetime(2026, 7, 21, 11)] * 2)
+
     def test_latest_complete_manifest_is_lightweight_and_does_not_load_rows(self):
         manifest = building_manifest()
         manifest.update(

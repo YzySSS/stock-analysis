@@ -33,6 +33,7 @@ from app.orchestration.market_timing_schema import ensure_market_timing_schema
 from app.orchestration.market_timing_v19_schema import ensure_market_timing_v19_schema
 from app.orchestration.portfolio_schema import ensure_portfolio_schema
 from app.orchestration.realtime_moneyflow_schema import ensure_realtime_moneyflow_schema
+from app.orchestration.realtime_moneyflow_clock_schema import ensure_realtime_moneyflow_clock_schema
 from app.orchestration.realtime_lifecycle_schema import ensure_realtime_lifecycle_schema
 from app.orchestration.realtime_schema import ensure_realtime_schema
 from app.orchestration.redundant_index_schema import drop_exact_duplicate_indexes
@@ -154,6 +155,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration('0038', 'independent continuous observation cohorts', ensure_continuous_observation_schema),
     Migration("0039", "tracking minute price covering read index", ensure_tracking_minute_covering_index),
     Migration("0040", "exact tracked minute daily display model", ensure_tracking_daily_schema),
+    Migration("0041", "realtime moneyflow batch and receipt clocks", ensure_realtime_moneyflow_clock_schema),
 )
 
 

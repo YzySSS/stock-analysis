@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from scripts.refresh_sentiment_v06_postclose import refresh_postclose
@@ -66,6 +66,56 @@ class SentimentPostcloseRefreshTest(unittest.TestCase):
             'trade_dates': 1, 'processed_days': 1, 'rows_synced': 0})
         with self.assertRaisesRegex(ValueError, 'no data'):
             self.run_refresh()
+        self.materializer.assert_not_called()
+
+    @patch('app.data_ingestion.daily_kline_sync.DailyKlineSync')
+    def test_dry_run_and_incomplete_repair_never_publish(self, daily):
+        self.repo.coverage.return_value = {'expected_rows': 100, 'daily_rows': 0}
+        self.assertEqual(self.run_refresh(dry_run=True, repair_inputs=True)['status'], 'dry_run')
+        daily.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'stock daily coverage'):
+            self.run_refresh(repair_inputs=True)
+        daily.return_value.run.assert_called_once_with(
+            start_date='2026-11-16', end_date='2026-11-16', limit=None, instrument_type='stock')
+        self.assertFalse(self.calls)
+        self.materializer.assert_not_called()
+
+    @patch('app.data_ingestion.factor_input_history_sync.FactorInputHistorySync')
+    def test_unrelated_basic_rows_cannot_authorize_factor_update(self, factors):
+        self.repo.coverage.return_value = {'expected_rows': 1, 'daily_rows': 1, 'factor_rows': 0}
+        factors.return_value.fetch_stock_codes.return_value = ['sh.600001']
+        factors.return_value.fetch_daily_basic_map.return_value = {
+            '123456': {'turnover_rate': 0, 'total_mv': 20}}
+        with self.assertRaisesRegex(ValueError, 'daily_basic coverage'):
+            self.run_refresh(repair_inputs=True)
+        factors.return_value.run.assert_not_called()
+        self.materializer.assert_not_called()
+
+    @patch('app.stock_selection.technical_feature_daily.TechnicalFeatureDailyRefreshService')
+    @patch('app.data_ingestion.factor_input_history_sync.FactorInputHistorySync')
+    @patch('app.data_ingestion.daily_kline_sync.DailyKlineSync')
+    def test_only_target_day_and_recheck_after_each_step(self, daily, factors, technical):
+        missing = {'expected_rows': 1, 'daily_rows': 0, 'technical_rows': 0, 'factor_rows': 0}
+        prices = dict(missing, daily_rows=1)
+        valued = dict(prices, factor_rows=1)
+        ready = dict(valued, technical_rows=1, covered_rows=1)
+        self.repo.coverage.side_effect = [missing, prices, valued, ready, ready]
+        factors.return_value.fetch_stock_codes.return_value = ['sh.600001']
+        factors.return_value.fetch_daily_basic_map.return_value = {
+            '600001': {'turnover_rate': 0, 'total_mv': 20}}
+        result = self.run_refresh(repair_inputs=True)
+        self.assertEqual(list(result['dependencies']), ['daily', 'factor', 'technical', 'moneyflow', 'chip'])
+        self.assertEqual(factors.return_value.run.call_args.kwargs['trade_dates_override'], ['2026-11-16'])
+        technical.return_value.refresh.assert_called_once_with('2026-11-16')
+        self.materializer.return_value.materialize.assert_called_once()
+
+    @patch('app.stock_selection.technical_feature_daily.TechnicalFeatureDailyRefreshService')
+    def test_stale_technical_source_date_blocks_after_repair(self, technical):
+        self.repo.coverage.return_value = {
+            'expected_rows': 100, 'daily_rows': 100, 'factor_rows': 100, 'technical_rows': 97}
+        with self.assertRaisesRegex(ValueError, 'technical coverage'):
+            self.run_refresh(repair_inputs=True)
+        technical.return_value.refresh.assert_called_once()
         self.materializer.assert_not_called()
 
     def test_partially_missing_valid_intersection_preserves_old_snapshot(self):

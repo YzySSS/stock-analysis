@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -105,6 +107,7 @@ class AuthBoundaryTests(unittest.TestCase):
         result = subprocess.run(
             [
                 sys.executable,
+                "-X", "utf8",
                 str(PROJECT_ROOT / "scripts" / "configure_site_auth.py"),
                 "--help",
             ],
@@ -112,6 +115,7 @@ class AuthBoundaryTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -127,19 +131,22 @@ class AuthBoundaryTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            _replace_env_values(
-                env_path,
-                {
-                    "SITE_AUTH_USERNAME": "dax",
-                    "SITE_AUTH_SESSION_SECRET": "x" * 48,
-                },
-            )
+            with patch("scripts.configure_site_auth.os.chmod", wraps=os.chmod) as chmod:
+                _replace_env_values(
+                    env_path,
+                    {
+                        "SITE_AUTH_USERNAME": "dax",
+                        "SITE_AUTH_SESSION_SECRET": "x" * 48,
+                    },
+                )
+                self.assertEqual(chmod.call_args.args[1], 0o600)
 
             lines = env_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(lines.count("SITE_AUTH_USERNAME=dax"), 1)
             self.assertFalse(any("stale-last-value" in line for line in lines))
             self.assertEqual(lines.count(f"SITE_AUTH_SESSION_SECRET={'x' * 48}"), 1)
-            self.assertEqual(env_path.stat().st_mode & 0o777, 0o600)
+            if sys.platform != "win32":  # NTFS uses ACLs, not Unix mode bits.
+                self.assertEqual(env_path.stat().st_mode & 0o777, 0o600)
 
     def test_next_path_only_allows_same_site_absolute_paths(self):
         self.assertEqual(safe_next_path("/selection?run_id=abc"), "/selection?run_id=abc")

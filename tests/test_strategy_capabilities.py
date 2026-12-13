@@ -83,7 +83,7 @@ class StrategyCapabilityContractTests(unittest.TestCase):
         ]
 
         with patch(
-            "app.strategies.capability.mysql_conn",
+            "app.strategies.capability.mysql_read_conn",
             return_value=connection_context,
         ):
             snapshot = StrategyCapabilityService._query_dataset_snapshot()

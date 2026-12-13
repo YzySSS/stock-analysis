@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from app.data_ingestion.market_opinion_repository import hydrate_sector_opinion_rows
@@ -1867,7 +1867,9 @@ class StockSelector:
         rows = self.repository.load_candidate_rows(
             daily_kline_operator=daily_kline_operator,
             cutoff_date=cutoff_date,
-            use_pit_fundamental=self.strategy_id in PIT_FUNDAMENTAL_STRATEGY_IDS,
+            # The shared hot query has no PIT join. Version-specific handling
+            # of absent PIT data remains in _build_candidate.
+            use_pit_fundamental=False,
             fundamental_date_operator=fundamental_date_operator,
             fundamental_as_of_date=fundamental_as_of_date,
             use_realtime=use_realtime,
@@ -2353,7 +2355,44 @@ class StockSelector:
             values.append(value)
         return values
 
-    def finalize_sentiment_results(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _trade_plan_history(
+        self, items: Sequence[Dict[str, Any]]
+    ) -> dict[str, list[dict[str, Any]]]:
+        if not items or self.strategy_id == "a_share_sentiment_v06":
+            return {}
+        decision = self._resolve_decision_as_of()
+        if decision is None:
+            # A detached rerank may carry the cut only on the candidates.
+            clocks = {
+                to_shanghai_wall_clock(self._resolve_decision_as_of(item["decision_as_of"]))
+                for item in items if item.get("decision_as_of")
+            }
+            if len(clocks) > 1:
+                raise ValueError("trade plans require one decision_as_of")
+            decision = next(iter(clocks), None)
+        latest = None
+        if decision is not None:
+            decision = to_shanghai_wall_clock(decision)
+            latest = decision.date()
+            if decision.time() < time(15, 5):
+                latest -= timedelta(days=1)
+        cutoffs: dict[str, str] = {}
+        for item in items:
+            code = item.get("code")
+            daily = self._parse_as_of(item.get("trade_date"))
+            if not code or daily is None:
+                continue
+            cutoff = (min(daily.date(), latest) if latest else daily.date()).isoformat()
+            if cutoffs.setdefault(code, cutoff) != cutoff:
+                raise ValueError("conflicting trade plan cutoffs for the same code")
+        if not cutoffs:
+            return {}
+        return self.repository.load_trade_plan_history(cutoffs, decision_as_of=decision)
+
+    def finalize_sentiment_results(
+        self, items: List[Dict[str, Any]], *,
+        technical_history: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> List[Dict[str, Any]]:
         """Attach risk-controlled trade grades without removing ranked candidates.
 
         Only the highest-ranked eligible stock in a theme can be marked
@@ -2363,6 +2402,8 @@ class StockSelector:
         if self.strategy_id != "a_share_sentiment":
             return items
 
+        if technical_history is None:
+            technical_history = self._trade_plan_history([item for item in items if not item.get("trade_plan")])
         grade_config = self.strategy.config.get("trade_grading", {}) or {}
         max_tradable_per_theme = max(int(grade_config.get("max_tradable_per_theme") or 1), 1)
         required_daily_states = set(grade_config.get("required_daily_states") or ["confirmed", "breakout"])
@@ -2381,6 +2422,7 @@ class StockSelector:
                 item,
                 strategy_id="a_share_sentiment",
                 raw_metrics=self._build_raw_metrics(item, strategy_raw_metrics),
+                technical_rows=technical_history.get(item.get("code"), []),
             )
             if trade_plan:
                 item["trade_plan"] = trade_plan
@@ -2491,6 +2533,14 @@ class StockSelector:
         preserved_price = item.get("selected_price") or raw_metrics.get("selected_price")
         preserved_price_type = item.get("selected_price_type") or raw_metrics.get("selected_price_type")
         preserved_price_source = item.get("selected_price_source") or raw_metrics.get("selected_price_source")
+        if preserved_price is not None and preserved_price_type == "daily_close" and item.get("selected_price_trade_date"):
+            return {
+                "selected_price": preserved_price,
+                "selected_price_type": "daily_close",
+                "selected_price_source": preserved_price_source or "daily_kline",
+                "selected_price_trade_date": item["selected_price_trade_date"],
+                "selected_price_quote_time": None,
+            }
         if preserved_price is not None and preserved_price_type == "realtime":
             return {
                 "selected_price": preserved_price,
@@ -2822,6 +2872,7 @@ class StockSelector:
             final_scored=scored,
             selected=selected,
         )
+        technical_history = self._trade_plan_history(selected)
         results = []
         for index, item in enumerate(selected, start=1):
             explain = self._enhance_explain(item)
@@ -2854,11 +2905,14 @@ class StockSelector:
                     enriched,
                     strategy_id=enriched.get("strategy_id") or self.strategy_id,
                     raw_metrics=self._build_raw_metrics(enriched),
+                    technical_rows=technical_history.get(enriched.get("code"), []),
                 )
                 if trade_plan:
                     enriched["trade_plan"] = trade_plan
             results.append(enriched)
-        return self.finalize_sentiment_results(results) if self.strategy_id == "a_share_sentiment" else results
+        if self.strategy_id == "a_share_sentiment":
+            return self.finalize_sentiment_results(results, technical_history=technical_history)
+        return results
 
     def run_from_mysql(
         self,
@@ -2907,7 +2961,10 @@ class StockSelector:
                 "strategy_display_name": item.get("strategy_display_name") or self.strategy_meta.get("display_name"),
                 "strategy_version": item.get("strategy_version") or self.strategy_meta.get("version"),
                 "saved_from_run_id": item.get("run_id"),
-                "selection_clock_mode": clock_mode,
+                "input_snapshot_id": item.get("input_snapshot_id"),
+                "decision_as_of": item.get("decision_as_of"),
+                "evidence_ids": item.get("evidence_ids") or [],
+                "selection_clock_mode": item.get("decision_clock_mode") or clock_mode,
                 **price_snapshot,
                 "factors": item.get("factors", {}),
                 "explain": item.get("explain", {}),

@@ -33,6 +33,17 @@ class FlowClockTests(unittest.TestCase):
         self.assertFalse(result['provider_time_verified'])
         self.assertIsNone(result['provider_observed_at'])
 
+    def test_real_receipt_is_not_used_as_provider_timestamp(self):
+        receipt = NOW - timedelta(minutes=1)
+        context = flow_clock_context(flow(received_at=receipt, batch_id='flow-1'), NOW)
+        self.assertTrue(context['usable'])
+        self.assertEqual(context['received_at'], str(receipt))
+        self.assertEqual(context['batch_id'], 'flow-1')
+        self.assertFalse(context['provider_time_verified'])
+        self.assertIsNone(context['provider_observed_at'])
+        for invalid in (NOW + timedelta(seconds=1), NOW - timedelta(minutes=3)):
+            self.assertFalse(flow_clock_context(flow(received_at=invalid), NOW)['usable'])
+
     def test_previous_day_not_realtime(self):
         row = flow();row['trade_date']=date(2026,12,3);row['quote_time']=NOW-timedelta(days=1)
         self.assertEqual(flow_clock_context(row,NOW)['status'],'previous_day')

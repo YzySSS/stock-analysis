@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import random
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import date, datetime, time
 from pathlib import Path
@@ -11,6 +12,7 @@ from statistics import median
 from typing import Any, Iterable, Mapping, Sequence
 
 from app.shared.db import mysql_conn, mysql_read_conn
+from app.shared.market_clock import SHANGHAI_TZ, to_shanghai_wall_clock
 
 
 SPEC_PATH = Path(__file__).resolve().parent / "specs" / "strategy_factor_evaluation_v2.json"
@@ -18,6 +20,34 @@ PROTOCOL_ID = "strategy_factor_evaluation_v2"
 DEFAULT_BENCHMARK_CODE = "000300.SH"
 DEFAULT_ROUND_TRIP_COST_PCT = 0.25
 MAX_OUTCOME_ATTEMPTS = 5
+VISIBLE_PROTOCOL_ID = "strategy_factor_evaluation_visible_open_v4"
+VISIBLE_LABEL_VERSION = "adjusted_visible_open_v3"
+
+
+def _visible_open_spec() -> dict[str, Any]:
+    return {
+        **load_factor_evaluation_spec(),
+        "protocol_id": VISIBLE_PROTOCOL_ID,
+        "version": "v4",
+        "sampling": "first_valid_stock_decision_day_366_calendar_days_50000_row_budget",
+        "label_contract": VISIBLE_LABEL_VERSION,
+        "entry_clock": "market_open_strictly_after_reference_decision_and_publication_dates",
+        "return_type": "daily_open_to_close_diagnostic_not_execution",
+    }
+
+
+def _visible_signal_date(manifest: Mapping[str, Any]) -> date | None:
+    """Trading-day anchor for daily diagnostics, never a simulated fill."""
+    decision = manifest.get("decision_as_of")
+    published = manifest.get("published_at")
+    reference = manifest.get("trade_date")
+    if not (isinstance(decision, datetime) and isinstance(published, datetime)
+            and type(reference) is date):
+        return None
+    decision, published = map(to_shanghai_wall_clock, (decision, published))
+    if published < decision:
+        return None
+    return max(reference, decision.date(), published.date())
 
 
 def _retryable_outcome_sql(alias: str) -> str:
@@ -239,20 +269,28 @@ def factor_evaluation_spec_hash() -> str:
     return _sha256(load_factor_evaluation_spec())
 
 
-def version_adjusted_path_evaluation(payload: dict[str, Any]) -> None:
+def version_adjusted_path_evaluation(
+    payload: dict[str, Any], *, visible_open: bool = False
+) -> None:
     """A new sampling/label contract must not overwrite legacy evaluation IDs."""
     spec = load_factor_evaluation_spec()
     spec = {**spec, 'protocol_id': 'strategy_factor_evaluation_adjusted_path_v3',
             'sampling': 'first_valid_stock_day_366_calendar_days_50000_row_budget',
             'label_contract': 'adjusted_path_v2_optimization_eligible_only'}
+    if visible_open:
+        spec = _visible_open_spec()
+    suffix = ':vo4:' if visible_open else ':ap2:'
     for section in ('evaluations', 'groups', 'ablations'):
         for row in payload.get(section, []):
             old_id = row['evaluation_id']
-            row['evaluation_id'] = old_id[:100] + ':ap2:' + _sha256(old_id)[:20]
+            row['evaluation_id'] = old_id[:100] + suffix + _sha256(old_id)[:20]
             if section == 'evaluations':
                 row['protocol_id'] = spec['protocol_id']
                 row['spec_hash'] = _sha256(spec)
                 row['details_json']['methodology'] = spec
+            elif visible_open and section == "groups":
+                # The V4 query already supplies cost-adjusted returns.
+                row["cost_adjusted_return_pct"] = row["average_return_pct"]
 
 
 def maturity_state(
@@ -719,12 +757,9 @@ class StrategyFactorEvaluationRepository:
         )
         eligible_count = sum(bool(row.get("in_eligible_pool")) for row in rows)
         selected_count = sum(bool(row.get("is_selected")) for row in rows)
-        earliest_execution = datetime.combine(
-            decision_as_of.date(),
-            time(9, 30),
-        )
-        if decision_as_of.time() >= time(9, 30):
-            earliest_execution = None
+        # The opening price cannot be assumed executable from the decision
+        # clock alone. Bind the first subsequent market session at label time.
+        earliest_execution = None
 
         manifest_sql = """
         INSERT INTO strategy_factor_snapshot_manifest (
@@ -1002,11 +1037,13 @@ class StrategyFactorEvaluationRepository:
         *,
         horizons: Sequence[int] = (1, 3, 5, 10, 20),
         manifest_limit: int = 20,
+        observed_through: datetime | None = None,
     ) -> dict[str, Any]:
         horizon_values = sorted({int(value) for value in horizons if int(value) > 0})
         if not horizon_values:
             raise ValueError("at least one positive horizon is required")
         horizon_placeholders = ",".join(["%s"] * len(horizon_values))
+        observed = to_shanghai_wall_clock(observed_through or datetime.now(SHANGHAI_TZ))
         with self._read_connection_factory() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
@@ -1018,6 +1055,7 @@ class StrategyFactorEvaluationRepository:
                 )
                 market_dates = [
                     row["trade_date"] for row in (cursor.fetchall() or [])
+                    if datetime.combine(row["trade_date"], time(15)) <= observed
                 ]
                 maturity_cutoffs = mature_horizon_cutoffs(
                     market_dates,
@@ -1038,6 +1076,8 @@ class StrategyFactorEvaluationRepository:
                         f"""
                         (
                             m.trade_date <= %s
+                            AND m.decision_as_of < DATE_ADD(%s, INTERVAL 1 DAY)
+                            AND pub.published_at < DATE_ADD(%s, INTERVAL 1 DAY)
                             AND EXISTS (
                                 SELECT 1
                                 FROM strategy_factor_snapshot ms
@@ -1054,11 +1094,17 @@ class StrategyFactorEvaluationRepository:
                         )
                         """
                     )
-                    maturity_params.extend((cutoff_date, horizon))
+                    maturity_params.extend((cutoff_date, cutoff_date, cutoff_date, horizon))
                 cursor.execute(
                     f"""
-                    SELECT m.*
+                    SELECT m.*, pub.published_at
                     FROM strategy_factor_snapshot_manifest m
+                    INNER JOIN sentiment_candidate_snapshot_manifest pub
+                        ON pub.snapshot_id=m.source_snapshot_id
+                       AND pub.strategy_id=m.strategy_id
+                       AND pub.strategy_version=m.strategy_version
+                       AND pub.status='ready' AND pub.quality_status='passed'
+                       AND pub.published_at >= m.decision_as_of
                     WHERE EXISTS (
                         SELECT 1
                         FROM strategy_factor_snapshot s
@@ -1075,15 +1121,14 @@ class StrategyFactorEvaluationRepository:
                     ),
                 )
                 manifests = cursor.fetchall() or []
-        date_index = {value: index for index, value in enumerate(market_dates)}
         inserted_or_updated = 0
         pending = 0
         blocked = 0
         for manifest in manifests:
-            signal_date = manifest["trade_date"]
-            index = date_index.get(signal_date)
-            if index is None:
+            signal_date = _visible_signal_date(manifest)
+            if signal_date is None:
                 continue
+            entry_index = bisect_right(market_dates, signal_date)
             with self._read_connection_factory() as conn:
                 with conn.cursor() as cursor:
                     cursor.execute(
@@ -1123,8 +1168,7 @@ class StrategyFactorEvaluationRepository:
                 )
                 if not missing_rows:
                     continue
-                exit_index = index + int(horizon)
-                entry_index = index + 1
+                exit_index = entry_index + int(horizon) - 1
                 if entry_index >= len(market_dates) or exit_index >= len(market_dates):
                     pending += len(missing_rows)
                     continue
@@ -1136,13 +1180,29 @@ class StrategyFactorEvaluationRepository:
                     entry_date=entry_date,
                     exit_date=exit_date,
                     horizon_days=int(horizon),
+                    manifest=manifest,
                 )
                 if not outcome_rows:
                     continue
                 with self._connection_factory(dict_cursor=False) as conn:
                     with conn.cursor() as cursor:
+                        # A concurrent refresh may have settled the same row
+                        # since our read. Only blocked rows may be replaced.
+                        # MySQL evaluates assignments left to right: status last.
+                        fields = (
+                            "signal_trade_date", "entry_trade_date", "exit_trade_date",
+                            "entry_price", "exit_price", "gross_return_pct",
+                            "cost_adjusted_return_pct", "benchmark_return_pct",
+                            "benchmark_excess_return_pct", "mfe_pct", "mae_pct",
+                            "label_hash", "metadata_json", "computed_at", "block_reason",
+                            "execution_status",
+                        )
+                        updates = ", ".join(
+                            f"{field}=IF(execution_status='blocked',VALUES({field}),{field})"
+                            for field in fields
+                        )
                         cursor.executemany(
-                            """
+                            f"""
                             INSERT INTO strategy_factor_outcome (
                                 factor_snapshot_id, snapshot_id, strategy_id,
                                 strategy_version, code, signal_trade_date,
@@ -1164,22 +1224,7 @@ class StrategyFactorEvaluationRepository:
                                 %s,%s,%s,
                                 %s,%s
                             )
-                            ON DUPLICATE KEY UPDATE
-                                entry_trade_date=VALUES(entry_trade_date),
-                                exit_trade_date=VALUES(exit_trade_date),
-                                entry_price=VALUES(entry_price),
-                                exit_price=VALUES(exit_price),
-                                gross_return_pct=VALUES(gross_return_pct),
-                                cost_adjusted_return_pct=VALUES(cost_adjusted_return_pct),
-                                benchmark_return_pct=VALUES(benchmark_return_pct),
-                                benchmark_excess_return_pct=VALUES(benchmark_excess_return_pct),
-                                mfe_pct=VALUES(mfe_pct),
-                                mae_pct=VALUES(mae_pct),
-                                execution_status=VALUES(execution_status),
-                                block_reason=VALUES(block_reason),
-                                label_hash=VALUES(label_hash),
-                                metadata_json=VALUES(metadata_json),
-                                computed_at=VALUES(computed_at)
+                            ON DUPLICATE KEY UPDATE {updates}
                             """,
                             outcome_rows,
                         )
@@ -1201,7 +1246,13 @@ class StrategyFactorEvaluationRepository:
         entry_date: date,
         exit_date: date,
         horizon_days: int,
+        manifest: Mapping[str, Any] | None = None,
     ) -> list[tuple[Any, ...]]:
+        if manifest is not None and (
+            _visible_signal_date(manifest) != signal_date or entry_date <= signal_date
+        ):
+            raise ValueError("factor label entry predates the visibility boundary")
+        methodology = VISIBLE_LABEL_VERSION if manifest is not None else "adjusted_path_v2"
         codes = [str(row["code"]) for row in factor_rows]
         if not codes:
             return []
@@ -1211,7 +1262,7 @@ class StrategyFactorEvaluationRepository:
             with conn.cursor() as cursor:
                 cursor.execute(
                     f"""
-                    SELECT k.code, k.trade_date, k.open, k.high, k.low, k.close,
+                    SELECT k.code, k.trade_date, k.open, k.high, k.low, k.close, k.volume,
                            af.adj_factor
                     FROM daily_kline k
                     LEFT JOIN adj_factor_daily af
@@ -1286,6 +1337,13 @@ class StrategyFactorEvaluationRepository:
             elif not exit_row or exit_price is None or exit_price <= 0:
                 status = "blocked"
                 block_reason = "no_horizon_exit_quote"
+            elif manifest is not None and any(
+                (_to_float(bar.get("volume")) or 0) <= 0
+                or _to_float(bar.get("high")) == _to_float(bar.get("low"))
+                for bar in (entry, exit_row)
+            ):
+                status = "blocked"
+                block_reason = "insufficient_execution_evidence"
             elif not entry_adj or entry_adj <= 0 or not exit_adj or exit_adj <= 0:
                 status = "blocked"
                 block_reason = "missing_adjustment_factor"
@@ -1332,7 +1390,7 @@ class StrategyFactorEvaluationRepository:
                 "execution_status": status,
                 "mfe_pct": mfe,
                 "mae_pct": mae,
-                "methodology_version": "adjusted_path_v2",
+                "methodology_version": methodology,
             }
             prior = prior_outcomes.get(int(factor_row['id'])) or {}
             prior_metadata = _json_value(prior.get('metadata_json'), {})
@@ -1344,7 +1402,7 @@ class StrategyFactorEvaluationRepository:
                     'computed_at': str(prior.get('computed_at')),
                 })
             metadata = {
-                "methodology_version": "adjusted_path_v2",
+                "methodology_version": methodology,
                 "attempt_count": int(prior_metadata.get('attempt_count') or (1 if prior else 0)) + 1,
                 "retry_history": retry_history[-MAX_OUTCOME_ATTEMPTS:],
                 "entry_rule": "next_tradable_open",
@@ -1359,6 +1417,14 @@ class StrategyFactorEvaluationRepository:
                 "round_trip_cost_pct": DEFAULT_ROUND_TRIP_COST_PCT,
                 "industry_excess_status": "not_available",
             }
+            if manifest is not None:
+                metadata.update(
+                    reference_trade_date=manifest["trade_date"],
+                    decision_as_of=manifest["decision_as_of"],
+                    published_at=manifest["published_at"],
+                    entry_rule="market_open_after_visible_signal_date",
+                    diagnostic_only=True,
+                )
             result.append(
                 (
                     factor_row["id"],
@@ -1408,7 +1474,8 @@ class StrategyFactorEvaluationRepository:
                     with conn.cursor() as cursor:
                         cursor.execute(
                             f"""
-                            SELECT s.trade_date, s.code, s.score, s.factor_json,
+                            SELECT DATE(m.decision_as_of) AS trade_date,
+                                   s.code, s.score, s.factor_json,
                                    s.contribution_json,
                                    JSON_UNQUOTE(
                                        JSON_EXTRACT(
@@ -1426,7 +1493,10 @@ class StrategyFactorEvaluationRepository:
                                AND o.execution_status='ready'
                             WHERE s.strategy_id=%s
                               AND s.strategy_version=%s
-                              AND s.trade_date >= DATE_SUB(CURDATE(), INTERVAL 366 DAY)
+                              AND m.decision_as_of >= DATE_SUB(CURDATE(), INTERVAL 366 DAY)
+                              AND JSON_UNQUOTE(JSON_EXTRACT(o.metadata_json, '$.methodology_version'))=%s
+                              AND o.entry_trade_date > DATE(m.decision_as_of)
+                              AND o.entry_trade_date > o.signal_trade_date
                               AND JSON_EXTRACT(o.metadata_json, '$.optimization_eligible') = true
                               AND {scope_sql}
                               AND (
@@ -1436,13 +1506,14 @@ class StrategyFactorEvaluationRepository:
                                   )
                                   OR %s='selected_top_k'
                               )
-                            ORDER BY s.trade_date, s.code, m.decision_as_of, s.id
+                            ORDER BY DATE(m.decision_as_of), s.code, m.decision_as_of, s.id
                             LIMIT 50001
                             """,
                             (
                                 int(horizon),
                                 strategy_id,
                                 strategy_version,
+                                VISIBLE_LABEL_VERSION,
                                 scope_name,
                             ),
                         )
@@ -1463,7 +1534,7 @@ class StrategyFactorEvaluationRepository:
                     horizon_days=int(horizon),
                     factor_keys=factor_keys,
                 )
-                version_adjusted_path_evaluation(computed)
+                version_adjusted_path_evaluation(computed, visible_open=True)
                 self._save_evaluation_payload(computed)
                 written += len(computed["evaluations"])
                 summaries.append(
@@ -1687,10 +1758,17 @@ class StrategyFactorEvaluationRepository:
                         FROM strategy_factor_evaluation e
                         WHERE e.strategy_id=m.strategy_id
                           AND e.strategy_version=m.strategy_version
+                          AND e.protocol_id=%s
                     ), 'data_only')
                     WHERE m.strategy_id=%s AND m.strategy_version=%s
+                      AND EXISTS (
+                        SELECT 1 FROM strategy_factor_snapshot s
+                        INNER JOIN strategy_factor_outcome o ON o.factor_snapshot_id=s.id
+                        WHERE s.manifest_id=m.id
+                          AND JSON_UNQUOTE(JSON_EXTRACT(o.metadata_json, '$.methodology_version'))=%s
+                      )
                     """,
-                    (strategy_id, strategy_version),
+                    (VISIBLE_PROTOCOL_ID, strategy_id, strategy_version, VISIBLE_LABEL_VERSION),
                 )
 
     def latest_summary(
@@ -1705,8 +1783,9 @@ class StrategyFactorEvaluationRepository:
             "strategy_id=%s",
             "horizon_days=%s",
             "scope_name=%s",
+            "protocol_id=%s",
         ]
-        params: list[Any] = [strategy_id, int(horizon_days), scope_name]
+        params: list[Any] = [strategy_id, int(horizon_days), scope_name, VISIBLE_PROTOCOL_ID]
         if strategy_version:
             conditions.append("strategy_version=%s")
             params.append(strategy_version)
@@ -1756,7 +1835,7 @@ class StrategyFactorEvaluationRepository:
                     """,
                     (
                         f"{strategy_id}:{strategy_version or '%'}:"
-                        f"{scope_name}:{int(horizon_days)}:ablation:%",
+                        f"{scope_name}:{int(horizon_days)}:ablation:%:vo4:%",
                     ),
                 )
                 ablations = cursor.fetchall() or []
@@ -1802,8 +1881,8 @@ class StrategyFactorEvaluationRepository:
             return decoded_rows
 
         return {
-            "protocol_id": PROTOCOL_ID,
-            "spec_hash": factor_evaluation_spec_hash(),
+            "protocol_id": VISIBLE_PROTOCOL_ID,
+            "spec_hash": _sha256(_visible_open_spec()),
             "status": "ready" if decoded else "collecting",
             "strategy_id": strategy_id,
             "strategy_version": strategy_version,

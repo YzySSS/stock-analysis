@@ -1,0 +1,3 @@
+# Research contracts are verified against the literal bytes, including line endings.
+app/stock_selection/specs/*.json text eol=lf
+app/etf_rotation/specs/*.json text eol=lf

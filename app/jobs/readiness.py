@@ -218,6 +218,8 @@ def _queue_snapshots() -> list[dict[str, Any]]:
                             NOW()
                         ) AS oldest_queued_age_seconds
                     FROM {definition.table}
+                    WHERE status IN ('queued', 'running')
+                       OR (status='failed' AND finished_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR))
                     """,
                     (definition.stale_seconds,),
                 )

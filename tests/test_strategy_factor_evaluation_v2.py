@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import unittest
-from datetime import date
+from datetime import date, datetime
+from unittest.mock import MagicMock, patch
 
 from app.stock_selection.factor_evaluation_v2 import (
+    StrategyFactorEvaluationRepository,
+    VISIBLE_PROTOCOL_ID,
+    version_adjusted_path_evaluation,
     benjamini_hochberg,
     evaluate_factor_records,
     mature_horizon_cutoffs,
@@ -15,6 +19,49 @@ from app.stock_selection.factor_evaluation_v2 import (
 
 
 class StrategyFactorEvaluationV2Test(unittest.TestCase):
+    def _refresh(self, published, *, cutoff=datetime(2026, 12, 15, 16)):
+        market_days = [date(2026, 12, day) for day in (10, 11, 14, 15)]
+        manifest = dict(id=42, trade_date=market_days[0],
+                        decision_as_of=datetime(2026, 12, 11, 11), published_at=published)
+        read = MagicMock()
+        cursor = read.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        cursor.fetchall.side_effect = [
+            [{"trade_date": day} for day in market_days], [manifest], [{"id": 9}], []
+        ]
+        repo = StrategyFactorEvaluationRepository(read_connection_factory=read)
+        with patch.object(repo, "_build_outcomes_for_horizon", return_value=[]) as build:
+            repo.refresh_outcomes(horizons=[1], observed_through=cutoff)
+        return build
+
+    def test_daily_label_starts_after_decision_and_publication_not_feature_date(self):
+        for publication, expected in [
+            (datetime(2026, 12, 11, 11, 2), date(2026, 12, 14)),
+            (datetime(2026, 12, 14, 10), date(2026, 12, 15)),
+        ]:
+            build = self._refresh(publication)
+            self.assertEqual(build.call_args.kwargs["entry_date"], expected)
+            self.assertEqual(build.call_args.kwargs["exit_date"], expected)
+            self.assertEqual(build.call_args.kwargs["manifest"]["trade_date"], date(2026, 12, 10))
+
+    def test_daily_label_requires_provable_visibility_and_completed_market_day(self):
+        self._refresh(None).assert_not_called()
+        self._refresh(datetime(2026, 12, 11, 10)).assert_not_called()
+        self._refresh(datetime(2026, 12, 11, 11, 2),
+                      cutoff=datetime(2026, 12, 14, 14, 59)).assert_not_called()
+
+    def test_visible_labels_get_separate_ids_and_do_not_double_charge(self):
+        def payload():
+            return {"evaluations": [{"evaluation_id": "signal", "details_json": {}}],
+                    "groups": [{"evaluation_id": "signal", "average_return_pct": .75,
+                                "cost_adjusted_return_pct": .5}]}
+        old, current = payload(), payload()
+        version_adjusted_path_evaluation(old)
+        version_adjusted_path_evaluation(current, visible_open=True)
+        self.assertNotEqual(old["evaluations"][0]["evaluation_id"],
+                            current["evaluations"][0]["evaluation_id"])
+        self.assertEqual(current["evaluations"][0]["protocol_id"], VISIBLE_PROTOCOL_ID)
+        self.assertEqual(current["groups"][0]["cost_adjusted_return_pct"], .75)
+
     def test_mature_horizon_cutoffs_use_market_day_offsets(self) -> None:
         market_dates = [date(2026, 7, day) for day in range(21, 27)]
 

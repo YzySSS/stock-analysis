@@ -323,12 +323,11 @@ class SentimentSnapshotMaterializationTests(unittest.TestCase):
             metadata={"provider_batch_ids": "batch-b,batch-a,batch-a"},
         )
 
-        self.assertEqual(
-            SentimentSnapshotMaterializationService._decision_realtime_batch_ids(
-                [batch]
-            ),
-            ["batch-a", "batch-b"],
-        )
+        get_ids = SentimentSnapshotMaterializationService._decision_realtime_batch_ids
+        with self.assertRaisesRegex(SentimentSnapshotMaterializationError, "multiple realtime batches"):
+            get_ids([batch])
+        batch.metadata["provider_batch_ids"] = "batch-a,batch-a"
+        self.assertEqual(get_ids([batch]), ["batch-a"])
 
     @staticmethod
     def candidate_rows(count: int = 100) -> list[dict[str, Any]]:

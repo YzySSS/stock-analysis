@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from app.api.routes import tracking as tracking_route
 from app.error_learning.tracker import SelectionResultTracker
+from app.shared.cache import InMemoryCacheBackend
 from app.tracking.repository import TrackingRepository
 
 
@@ -100,6 +101,68 @@ class FakeTracker:
 
 
 class TrackingRepositoryTests(unittest.TestCase):
+    def test_unrealized_and_completed_outcomes_have_independent_denominators(self):
+        summary = tracking_route._build_tracking_summary([
+            {"review_status": "tracking", "price_change_pct": 2, "max_drawdown_pct": -3},
+            {"review_status": "completed", "price_change_pct": -1},
+            {"review_status": "pending", "price_change_pct": None},
+        ])
+        self.assertEqual(summary["observation_return_count"], 2)
+        self.assertEqual(summary["observation_up_rate_pct"], 50)
+        self.assertEqual(summary["win_rate_pct"], 50)
+        self.assertEqual(summary["pending_count"], 1)
+        self.assertEqual(summary["completed_return_count"], 1)
+        self.assertEqual(summary["completed_win_rate_pct"], 0)
+        self.assertEqual(summary["worst_individual_drawdown_pct"], -3)
+        self.assertIsNone(summary["benchmark_return_pct"])
+        self.assertIsNone(summary["excess_return_pct"])
+
+    def test_plan_return_takes_precedence_over_later_mark_and_preserves_zero(self):
+        item = {"review_status": "completed", "price_change_pct": -4, "trade_plan_status": {
+            "completed": True, "completion_trade_date": "2026-12-11", "completion_return_pct": 6,
+            "methodology_version": "test", "is_simulated": True,
+        }}
+        zero = {"review_status": "completed", "price_change_pct": 2,
+                "trade_plan_status": {"completion_return_pct": 0}}
+        missing = {"review_status": "completed", "price_change_pct": 5,
+                   "trade_plan_status": {"completion_return_pct": None}}
+        summary = tracking_route._build_tracking_summary([item, zero, missing])
+        self.assertEqual(summary["completed_count"], 3)
+        self.assertEqual(summary["completed_return_count"], 2)
+        self.assertEqual(summary["completed_win_rate_pct"], 50)
+        self.assertIsNone(tracking_route._build_tracking_summary([])["completed_win_rate_pct"])
+        compact = tracking_route._compact_tracking_item(item)["trade_plan_status"]
+        self.assertTrue(compact["is_simulated"])
+        self.assertEqual(compact["completion_return_pct"], 6)
+        self.assertEqual(compact["completion_trade_date"], "2026-12-11")
+
+    def test_split_views_reuse_same_warm_revision_and_ignore_it_after_invalidation(self):
+        from app.display_cache import service as display
+        memory = InMemoryCacheBackend()
+        scope = dict(run_id=None, strategy_id=None, selection_date=None, instrument_type="stock")
+        page = dict(**scope, limit=10, offset=0, compact=True, include_runs=False, include_summary=False)
+        with patch.object(display, "get_cache_backend", return_value=memory), \
+             patch.object(tracking_route, "get_cache_backend", return_value=memory), \
+             patch.object(tracking_route, "SelectionResultTracker", return_value=FakeTracker()), \
+             patch.object(tracking_route, "_count_tracking_items", return_value=2) as count:
+            display.refresh("tracking")
+            count.reset_mock()
+            result = tracking_route.get_tracking_by_run(**page)
+            summary = tracking_route.get_tracking_summary(**scope, latest_only=False)
+            count.assert_not_called()
+            self.assertIsNone(result["filtered_summary"])
+            self.assertEqual(result["strategy_summaries"], [])
+            self.assertEqual(summary["filtered_summary"]["total_count"], 2)
+            self.assertEqual(summary["revision"], result["summary_revision"])
+            tracking_route.get_tracking_by_run(**{**page, "strategy_id": "custom"})
+            count.assert_called_once()
+            display.invalidate("market")
+            with patch.object(tracking_route, "_full_tracking_summary") as aggregate:
+                next_page = tracking_route.get_tracking_by_run(**page)
+                aggregate.assert_not_called()
+            self.assertNotEqual(result["summary_revision"], next_page["summary_revision"])
+            self.assertEqual(count.call_count, 2)
+
     def test_compact_tracking_record_keeps_strategy_version(self):
         item = {
             "code": "sh.600000",

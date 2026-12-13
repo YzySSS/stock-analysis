@@ -10,6 +10,7 @@ from decimal import Decimal
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from app.shared.db import mysql_conn
+from app.shared.settings import _get_bool_env
 from app.stock_selection.factor_evaluation_v2 import (
     StrategyFactorEvaluationRepository,
 )
@@ -18,7 +19,14 @@ from app.stock_selection.dataset_scope import (
     required_dataset_code_prefixes,
     sql_code_prefix_filter,
 )
+from app.stock_selection.paired_candidate_rows import PairedCandidateRows
 from app.stock_selection.repository import SelectionRepository
+from app.stock_selection.source_windows import (
+    QUOTE_TTL_SECONDS,
+    daily_reference_error,
+    moneyflow_window_sql,
+    quote_window_sql,
+)
 from app.stock_selection.selector import SENTIMENT_STRATEGY_IDS, StockSelector
 from app.stock_selection.sentiment_snapshot import (
     MIN_COVERAGE_RATIO,
@@ -35,7 +43,7 @@ SelectorFactory = Callable[[str, Mapping[str, Any], SelectionRepository], StockS
 # Persisted in source_batch_manifest.schema_version (VARCHAR(32)). Keep this
 # identifier compact and stable so a metadata-only version string cannot abort
 # an otherwise valid candidate snapshot transaction.
-MATERIALIZER_VERSION = "sentiment-snapshot-mat-v1"
+MATERIALIZER_VERSION = "sentiment-snapshot-mat-v2"
 MATERIALIZATION_LOCK_PREFIX = "sentiment_snapshot_materialize"
 SUPPORTED_STOCK_DATASETS = {
     "daily_kline",
@@ -536,6 +544,10 @@ class MySQLSentimentSnapshotInputRepository:
             errors.append("active stock universe is empty")
         if reference_trade_date is None:
             errors.append("daily_kline has no eligible reference trade date")
+        else:
+            issue = daily_reference_error(cursor, reference_trade_date, decision_as_of, clock_mode)
+            if issue:
+                errors.append(issue)
         coverage_ratio = 0.0 if expected <= 0 else covered / expected
         if coverage_ratio < minimum_coverage_ratio:
             errors.append(
@@ -705,24 +717,24 @@ class MySQLSentimentSnapshotInputRepository:
         expected_entities: int,
         universe_filter_sql: str = "",
     ) -> SourceDatasetBatch:
+        window_sql, params = quote_window_sql(decision_as_of)
         cursor.execute(
             f"""
             SELECT COUNT(*) AS actual_rows,
                    COUNT(DISTINCT realtime.code) AS actual_entities,
+                   MIN(realtime.quote_time) AS source_time_min,
                    MAX(realtime.quote_time) AS source_time,
                    MAX(realtime.received_at) AS received_at,
                    GROUP_CONCAT(DISTINCT realtime.source ORDER BY realtime.source) AS providers,
-                   GROUP_CONCAT(DISTINCT realtime.batch_id ORDER BY realtime.batch_id) AS provider_batch_ids
+                   MAX(realtime.batch_id) AS provider_batch_ids
             FROM stock_realtime_snapshot realtime
             INNER JOIN stock_basic sb ON sb.code=realtime.code
-            WHERE realtime.trade_date=%s
-              AND realtime.quote_time<=%s
-              AND COALESCE(realtime.is_stale, 0)=0
+            WHERE {window_sql}
               AND sb.instrument_type='stock'
               AND COALESCE(sb.is_delisted, 0)=0
               {universe_filter_sql}
             """,
-            (decision_as_of.date(), decision_as_of),
+            params,
         )
         row = cursor.fetchone() or {}
         return self._batch(
@@ -738,6 +750,8 @@ class MySQLSentimentSnapshotInputRepository:
                 "trade_date": decision_as_of.date(),
                 "providers": row.get("providers"),
                 "provider_batch_ids": row.get("provider_batch_ids"),
+                "source_time_min": row.get("source_time_min"),
+                "quote_ttl_seconds": QUOTE_TTL_SECONDS,
                 "stale_rows_excluded": True,
             },
         )
@@ -782,6 +796,14 @@ class MySQLSentimentSnapshotInputRepository:
                 "batch_identity": batch_identity,
                 "point_in_time_bounded": True,
             }
+            if dataset_name == "stock_realtime_moneyflow_snapshot":
+                metadata.update(
+                    collection_time=row.get("collection_time"),
+                    provider_time_verified=bool(
+                        row.get("actual_rows")
+                        and row.get("verified_rows") == row.get("actual_rows")
+                    ),
+                )
             batches.append(
                 self._batch(
                     dataset_name,
@@ -796,43 +818,31 @@ class MySQLSentimentSnapshotInputRepository:
                 )
             )
 
+        flow_window, flow_params = moneyflow_window_sql(decision_as_of)
         probe(
             "stock_realtime_moneyflow_snapshot",
-            """
+            f"""
             SELECT COUNT(*) AS actual_rows,
-                   COUNT(DISTINCT realtime.code) AS actual_entities,
-                   MIN(realtime.quote_time) AS source_time_min,
-                   MAX(realtime.quote_time) AS source_time,
-                   MAX(realtime.updated_at) AS received_at,
-                   MIN(realtime.trade_date) AS source_trade_date_min,
-                   MAX(realtime.trade_date) AS source_trade_date_max,
-                   GROUP_CONCAT(DISTINCT realtime.source ORDER BY realtime.source) AS providers,
-                   GROUP_CONCAT(
-                       DISTINCT CONCAT(realtime.source, '@', CAST(realtime.quote_time AS CHAR))
-                       ORDER BY realtime.source, realtime.quote_time
-                   ) AS provider_batch_ids
-            FROM stock_realtime_moneyflow_snapshot realtime
-            INNER JOIN stock_basic sb ON sb.code=realtime.code
-            WHERE realtime.trade_date = (
-                SELECT MAX(trade_date)
-                FROM stock_realtime_moneyflow_snapshot
-                WHERE quote_time<=%s AND created_at<=%s AND updated_at<=%s
-            )
-              AND realtime.quote_time<=%s
-              AND realtime.created_at<=%s
-              AND realtime.updated_at<=%s
-              AND realtime.quote_time >= DATE_SUB((
-                  SELECT MAX(quote_time)
-                  FROM stock_realtime_moneyflow_snapshot
-                  WHERE quote_time<=%s AND created_at<=%s AND updated_at<=%s
-              ), INTERVAL 20 MINUTE)
+                   COUNT(DISTINCT realtime_mf.code) AS actual_entities,
+                   COUNT(realtime_mf.provider_observed_at) AS verified_rows,
+                   MIN(realtime_mf.provider_observed_at) AS source_time_min,
+                   MAX(realtime_mf.provider_observed_at) AS source_time,
+                   MAX(realtime_mf.quote_time) AS collection_time,
+                   MAX(realtime_mf.received_at) AS received_at,
+                   MIN(realtime_mf.trade_date) AS source_trade_date_min,
+                   MAX(realtime_mf.trade_date) AS source_trade_date_max,
+                   GROUP_CONCAT(DISTINCT realtime_mf.source ORDER BY realtime_mf.source) AS providers,
+                   MAX(realtime_mf.batch_id) AS provider_batch_ids
+            FROM stock_realtime_moneyflow_snapshot realtime_mf
+            INNER JOIN stock_basic sb ON sb.code=realtime_mf.code
+            WHERE {flow_window}
               AND sb.instrument_type='stock'
               AND COALESCE(sb.is_delisted, 0)=0
             """,
-            [decision_as_of] * 9,
+            flow_params,
             expected=expected_entities,
             coverage_basis="active_stock_universe",
-            batch_identity="provider+quote_time",
+            batch_identity="provider+batch_id",
         )
         probe(
             "stock_popularity_snapshot",
@@ -1088,12 +1098,13 @@ class MySQLSentimentSnapshotInputRepository:
             alias = f"d{alias_index}"
             required_aliases.append(alias)
             if dataset_name == "stock_realtime_snapshot":
+                quote_window, quote_params = quote_window_sql(decision_as_of)
                 joins.append(
-                    f"LEFT JOIN (SELECT DISTINCT code FROM stock_realtime_snapshot "
-                    f"WHERE trade_date=%s AND quote_time<=%s AND COALESCE(is_stale, 0)=0) "
+                    f"LEFT JOIN (SELECT DISTINCT code FROM stock_realtime_snapshot realtime "
+                    f"WHERE {quote_window}) "
                     f"{alias} ON {alias}.code=sb.code"
                 )
-                params.extend([decision_as_of.date(), decision_as_of])
+                params.extend(quote_params)
             elif dataset_name == "stock_technical_feature_daily":
                 joins.append(
                     f"LEFT JOIN (SELECT DISTINCT code FROM {dataset_name} "
@@ -1360,9 +1371,19 @@ class SentimentSnapshotMaterializationService:
         dynamic = cls._dynamic_source_batches(datasets)
         if not dynamic:
             return None
-        # Freshness is constrained by the oldest required dynamic source.  A
-        # newer quote must not hide a stale factor/news/technical input.
-        oldest_source_time = min(item.source_time for item in dynamic if item.source_time)
+        # The audit already verified the last completed trading day against
+        # the calendar. Do not age its closing price over weekends/holidays.
+        if audit.clock_mode == "intraday":
+            dynamic = [
+                item for item in dynamic
+                if item.dataset_name not in MySQLSentimentSnapshotInputRepository._DATED_DATASETS
+                or item.source_time.date() != audit.reference_trade_date
+            ]
+        if not dynamic:
+            return None
+        oldest_source_time = min(
+            item.metadata.get("source_time_min") or item.source_time for item in dynamic
+        )
         return max(0, int((audit.decision_as_of - oldest_source_time).total_seconds()))
 
     @classmethod
@@ -1384,6 +1405,9 @@ class SentimentSnapshotMaterializationService:
         if maximum_age_days <= 0:
             maximum_age_days = DEFAULT_MAXIMUM_DATA_AGE_DAYS
         maximum_age_seconds = int(maximum_age_days * 86_400)
+        if audit.clock_mode == "intraday":
+            # The per-row quote window is tighter than the news refresh budget.
+            maximum_age_seconds = 3600
         if freshness_seconds is None:
             freshness_status = "unknown"
         elif freshness_seconds <= maximum_age_seconds:
@@ -1451,6 +1475,10 @@ class SentimentSnapshotMaterializationService:
             raw = dataset.metadata.get("provider_batch_ids")
             items = raw if isinstance(raw, (list, tuple, set)) else str(raw or "").split(",")
             values.update(str(item).strip() for item in items if str(item).strip())
+        if len(values) > 1:
+            raise SentimentSnapshotMaterializationError(
+                "multiple realtime batches cannot be combined in a decision"
+            )
         return sorted(values)
 
     @staticmethod
@@ -1742,16 +1770,30 @@ class SentimentSnapshotMaterializationService:
 
             base_batches = list(audit.datasets)
             outputs: list[dict[str, Any]] = []
-            for meta in strategy_metas:
-                outputs.append(
-                    self._run_strategy_core(
-                        prepared=prepared,
-                        audit=audit,
-                        strategy_meta=meta,
-                        base_batches=base_batches,
-                        max_picks=max_picks,
+            shared = (
+                PairedCandidateRows(prepared.selection_repository, audit.decision_as_of)
+                if _get_bool_env("SENTIMENT_PAIR_SHARED_INPUTS", True)
+                else None
+            )
+            try:
+                for meta in strategy_metas:
+                    outputs.append(
+                        self._run_strategy_core(
+                            prepared=prepared,
+                            audit=audit,
+                            strategy_meta=meta,
+                            base_batches=base_batches,
+                            max_picks=max_picks,
+                            shared=shared,
+                        )
                     )
-                )
+                    if shared is not None:
+                        shared.next_leg()
+            finally:
+                # Selectors survive for factor trace persistence. Raw database
+                # rows must not outlive this read view, including on failures.
+                if shared is not None:
+                    shared.clear()
             if self.local_clock_mode() != audit.clock_mode:
                 raise SentimentSnapshotMaterializationError(
                     "dual selection crossed a market clock boundary; retry both strategies together"
@@ -1819,6 +1861,7 @@ class SentimentSnapshotMaterializationService:
                 else "rejected"
             ),
             "mode": "stable_plus_shadow",
+            "candidate_sql_reused": shared is not None and shared.reused,
             "baseline_strategy_id": strategy_ids[0],
             "candidate_strategy_id": strategy_ids[1],
             "decision_as_of": audit.decision_as_of,
@@ -1838,6 +1881,7 @@ class SentimentSnapshotMaterializationService:
         strategy_meta: Mapping[str, Any],
         base_batches: Sequence[SourceDatasetBatch],
         max_picks: int | None,
+        shared: PairedCandidateRows | None = None,
     ) -> dict[str, Any]:
         strategy_id = str(strategy_meta.get("id") or "")
         overrides: dict[str, Any] = {}
@@ -1853,7 +1897,7 @@ class SentimentSnapshotMaterializationService:
         selector = self.selector_factory(
             strategy_id,
             overrides,
-            prepared.selection_repository,
+            shared if shared is not None else prepared.selection_repository,
         )
         bundle = selector.load_candidates_from_mysql(
             candidate_limit=None,

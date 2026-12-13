@@ -4,12 +4,13 @@ import hashlib
 import json
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Sequence
 
 from app.shared.cache import CacheBackend, get_cache_backend
 from app.shared.db import mysql_conn, mysql_read_conn
+from app.shared.market_clock import SHANGHAI_TZ, to_shanghai_wall_clock
 
 
 ConnectionFactory = Callable[..., AbstractContextManager]
@@ -45,7 +46,7 @@ SELECTION_CONTRACT_FIELDS = (
 def _local_now_naive() -> datetime:
     """Return the application/database wall clock used by MySQL DATETIME rows."""
 
-    return datetime.now().replace(tzinfo=None)
+    return to_shanghai_wall_clock(datetime.now(SHANGHAI_TZ))
 
 
 class SnapshotNotPublishableError(RuntimeError):
@@ -137,9 +138,7 @@ def _as_datetime(value: Any, *, field_name: str) -> datetime:
     else:
         raise ValueError(f"{field_name} is required")
 
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
-    return parsed
+    return to_shanghai_wall_clock(parsed)
 
 
 def _as_date(value: Any, *, field_name: str) -> date:
@@ -325,12 +324,14 @@ class SentimentCandidateSnapshotRepository:
         connection_factory: ConnectionFactory | None = None,
         cache_backend: CacheBackend | None = None,
         read_connection_factory: ConnectionFactory | None = None,
+        publication_owner: tuple[str, str] | None = None,
     ) -> None:
         self._connection_factory = connection_factory or mysql_conn
         self._read_connection_factory = (
             read_connection_factory or connection_factory or mysql_read_conn
         )
         self._cache_backend = cache_backend
+        self._publication_owner = publication_owner
 
     def _connect(self, *, dict_cursor: bool = True):
         return self._connection_factory(dict_cursor=dict_cursor)
@@ -601,6 +602,10 @@ class SentimentCandidateSnapshotRepository:
                 )
                 previous = cursor.fetchone() or {}
                 published_at = _local_now_naive()
+                if published_at < _as_datetime(manifest["decision_as_of"], field_name="decision_as_of"):
+                    raise SnapshotNotPublishableError("publication clock precedes decision")
+                if self._publication_owner:
+                    self._bind_refresh(cursor, manifest, metadata, published_at)
                 cursor.execute(
                     """
                     UPDATE sentiment_candidate_snapshot_manifest
@@ -635,31 +640,54 @@ class SentimentCandidateSnapshotRepository:
             self._write_latest_pointer(str(cache_payload["strategy_id"]), cache_payload)
         return SnapshotStageResult(snapshot_id, "ready", "passed", validation)
 
+    def _bind_refresh(self, cursor, manifest, metadata, published_at: datetime) -> None:
+        """Pin the result under the same row lock and transaction as publication.
+
+        A cancelled or reclaimed job cannot promote its staged rows. A recovered
+        worker sees the pinned id and resumes reading, not another computation.
+        """
+        run_id, worker_id = self._publication_owner
+        freshness = {
+            "status": metadata.get("freshness_status") or "published",
+            "trade_date": manifest.get("trade_date"),
+            "decision_as_of": manifest.get("decision_as_of"),
+            "decision_clock_mode": metadata.get("decision_clock_mode"),
+            "published_at": published_at,
+            "freshness_seconds": manifest.get("freshness_seconds"),
+            "coverage_ratio": float(manifest.get("coverage_ratio") or 0),
+        }
+        cursor.execute(
+            """
+            UPDATE selection_run
+            SET request_json=JSON_SET(request_json, '$.input_snapshot_id', %s,
+                    '$.data_freshness', CAST(%s AS JSON))
+            WHERE run_id=%s AND worker_id=%s AND status='running' AND cancel_requested=0
+              AND strategy_id=%s
+              AND JSON_UNQUOTE(JSON_EXTRACT(request_json,'$.strategy_version'))=%s
+              AND JSON_EXTRACT(request_json,'$.refresh_snapshot')=TRUE
+              AND JSON_TYPE(JSON_EXTRACT(request_json,'$.input_snapshot_id'))='NULL'
+            """,
+            (manifest["snapshot_id"], json.dumps(freshness, default=str),
+             run_id, worker_id, manifest["strategy_id"], manifest["strategy_version"]),
+        )
+        if cursor.rowcount != 1:
+            raise SnapshotNotPublishableError("refresh cancelled, reclaimed or already published")
+
     def stage_and_publish(self, **kwargs: Any) -> SnapshotStageResult:
         staged = self.stage_snapshot(**kwargs)
         if not staged.publishable:
             return staged
         return self.publish_snapshot(staged.snapshot_id)
 
-    def latest_complete_manifest(
-        self,
-        *,
-        snapshot_id: str | None = None,
-        strategy_id: str | None = None,
-        strategy_version: str | None = None,
-        trade_date: Any | None = None,
-        decision_as_of: Any | None = None,
-    ) -> Mapping[str, Any] | None:
-        """Read the latest ready manifest without loading candidate rows.
-
-        This is the cross-process source of truth when a process-local cache
-        has no pointer yet (for example after an API or worker restart).
-        """
-
+    @staticmethod
+    def _visible_manifest_query(snapshot_id, strategy_id, strategy_version, trade_date, decision_as_of):
+        """A historical reader may see only information already published by its cutoff."""
         conditions = [
             "status='ready'",
             "quality_status='passed'",
             "published_at IS NOT NULL",
+            "published_at <= NOW()",
+            "decision_as_of <= published_at",
         ]
         params: list[Any] = []
         if snapshot_id:
@@ -675,8 +703,9 @@ class SentimentCandidateSnapshotRepository:
             conditions.append("trade_date=%s")
             params.append(_as_date(trade_date, field_name="trade_date"))
         if decision_as_of is not None:
-            conditions.append("decision_as_of<=%s")
-            params.append(_as_datetime(decision_as_of, field_name="decision_as_of"))
+            cutoff = _as_datetime(decision_as_of, field_name="decision_as_of")
+            conditions.extend(("decision_as_of<=%s", "published_at<=%s"))
+            params.extend((cutoff, cutoff))
 
         manifest_sql = f"""
         SELECT *
@@ -685,6 +714,25 @@ class SentimentCandidateSnapshotRepository:
         ORDER BY decision_as_of DESC, published_at DESC, id DESC
         LIMIT 1
         """
+        return manifest_sql, params
+
+    def latest_complete_manifest(
+        self,
+        *,
+        snapshot_id: str | None = None,
+        strategy_id: str | None = None,
+        strategy_version: str | None = None,
+        trade_date: Any | None = None,
+        decision_as_of: Any | None = None,
+    ) -> Mapping[str, Any] | None:
+        """Read the latest ready manifest without loading candidate rows.
+
+        A cached pointer cannot prove it is still the newest published batch.
+        """
+
+        manifest_sql, params = self._visible_manifest_query(
+            snapshot_id, strategy_id, strategy_version, trade_date, decision_as_of
+        )
         with self._read_connect() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(manifest_sql, params)
@@ -702,35 +750,9 @@ class SentimentCandidateSnapshotRepository:
     ) -> PublishedSentimentSnapshot | None:
         """Read one published manifest and only rows carrying its exact ID."""
 
-        conditions = [
-            "status='ready'",
-            "quality_status='passed'",
-            "published_at IS NOT NULL",
-        ]
-        params: list[Any] = []
-        if snapshot_id:
-            conditions.append("snapshot_id=%s")
-            params.append(str(snapshot_id).strip())
-        if strategy_id:
-            conditions.append("strategy_id=%s")
-            params.append(strategy_id)
-        if strategy_version:
-            conditions.append("strategy_version=%s")
-            params.append(strategy_version)
-        if trade_date is not None:
-            conditions.append("trade_date=%s")
-            params.append(_as_date(trade_date, field_name="trade_date"))
-        if decision_as_of is not None:
-            conditions.append("decision_as_of<=%s")
-            params.append(_as_datetime(decision_as_of, field_name="decision_as_of"))
-
-        manifest_sql = f"""
-        SELECT *
-        FROM sentiment_candidate_snapshot_manifest
-        WHERE {' AND '.join(conditions)}
-        ORDER BY decision_as_of DESC, published_at DESC, id DESC
-        LIMIT 1
-        """
+        manifest_sql, params = self._visible_manifest_query(
+            snapshot_id, strategy_id, strategy_version, trade_date, decision_as_of
+        )
         with self._read_connect() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(manifest_sql, params)

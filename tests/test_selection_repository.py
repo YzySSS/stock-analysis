@@ -169,7 +169,7 @@ class SelectionRepositoryTests(unittest.TestCase):
             market_board="all",
             candidate_limit=None,
             decision_as_of=decision,
-            expected_realtime_batch_ids=["batch-b", "batch-a"],
+            expected_realtime_batch_ids=["batch-a"],
         )
 
         sql, params = cursor.executed[0]
@@ -177,21 +177,38 @@ class SelectionRepositoryTests(unittest.TestCase):
         self.assertIn("computed_at <= %s", sql)
         self.assertIn("ss2.trade_date <= %s", sql)
         self.assertIn("ss2.created_at <= %s", sql)
-        self.assertIn("realtime.trade_date = %s", sql)
+        self.assertIn("realtime.trade_date = DATE(%s)", sql)
         self.assertIn("realtime.quote_time <= %s", sql)
         self.assertIn("realtime.received_at <= %s", sql)
         self.assertIn("realtime.updated_at <= %s", sql)
-        self.assertIn("COALESCE(realtime.is_stale, 0) = 0", sql)
-        self.assertIn("realtime.batch_id IN (%s,%s)", sql)
+        self.assertIn("realtime.is_stale = 0", sql)
+        self.assertIn("realtime.batch_id = %s", sql)
+        self.assertIn("realtime.quote_time >= DATE_SUB(%s, INTERVAL 180 SECOND)", sql)
+        self.assertIn("realtime.quote_time <= realtime.received_at", sql)
         self.assertIn("realtime_mf.quote_time <= %s", sql)
+        self.assertIn("realtime_mf.received_at AS realtime_mf_received_at", sql)
+        self.assertIn("realtime_mf.provider_observed_at AS realtime_mf_quote_time", sql)
         self.assertIn("pop.quote_time <= %s", sql)
         self.assertIn("pop.updated_at <= %s", sql)
         self.assertEqual(params[0], "2026-07-21")
         self.assertEqual(params[1:4], [date(2026, 7, 21), decision, decision])
         self.assertEqual(params[4:6], ["2026-07-21", decision])
         self.assertEqual(params[6], 1)
-        self.assertEqual(params[11:13], ["batch-a", "batch-b"])
+        self.assertEqual(params[7:16], [decision] * 8 + ["batch-a"])
         self.assertEqual(params[-1], "stock")
+
+    def test_candidate_query_rejects_batch_unions_before_mysql(self):
+        cursor = FakeCursor()
+        with self.assertRaisesRegex(ValueError, "one realtime batch"):
+            SelectionRepository(connection_factory(cursor)).load_candidate_rows(
+                daily_kline_operator="<", cutoff_date="2026-12-14",
+                use_pit_fundamental=False, fundamental_date_operator="<",
+                fundamental_as_of_date="2026-12-14", use_realtime=True,
+                use_current_popularity=False, instrument_type="stock",
+                market_board="all", candidate_limit=None,
+                expected_realtime_batch_ids=["batch-b", "batch-a"],
+            )
+        self.assertEqual(cursor.executed, [])
 
     def test_candidate_query_rejects_dynamic_operator(self):
         repository = SelectionRepository(connection_factory(FakeCursor()))

@@ -4,6 +4,7 @@ from contextlib import AbstractContextManager
 from typing import Any, Callable, Sequence
 
 from app.shared.db import mysql_conn, mysql_read_conn
+from app.stock_selection.source_windows import moneyflow_window_sql, quote_window_sql
 
 
 ConnectionFactory = Callable[..., AbstractContextManager]
@@ -11,6 +12,15 @@ ConnectionFactory = Callable[..., AbstractContextManager]
 
 class SelectionRepository:
     """Persistence boundary for selection runs, candidates and saved results."""
+
+    # Keep the result blob off the list, SSE, polling and duplicate-submit paths.
+    RUN_SUMMARY_COLUMNS = """
+        run_id, strategy_id, instrument_type, market_board, max_picks, score_threshold,
+        save_requested, status, phase, progress_pct, estimated_seconds_left,
+        result_count, request_json, idempotency_date, worker_id, locked_at,
+        worker_heartbeat_at, cancel_requested, attempt_count, max_attempts, error_code,
+        error_message, started_at, finished_at, created_at, updated_at
+    """
 
     BOARD_FILTERS = {
         "all": "",
@@ -155,18 +165,21 @@ class SelectionRepository:
                     ),
                 )
 
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
+    def get_run(self, run_id: str, *, include_result: bool = True) -> dict[str, Any] | None:
+        columns = self.RUN_SUMMARY_COLUMNS
+        if include_result:
+            columns += ", result_json"
         with self._read_connect() as conn:
             with conn.cursor() as cursor:
-                cursor.execute("SELECT * FROM selection_run WHERE run_id=%s", (run_id,))
+                cursor.execute(f"SELECT {columns} FROM selection_run WHERE run_id=%s", (run_id,))
                 return cursor.fetchone()
 
     def list_runs(self, limit: int) -> list[dict[str, Any]]:
         with self._read_connect() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
-                    """
-                    SELECT *
+                    f"""
+                    SELECT {self.RUN_SUMMARY_COLUMNS}
                     FROM selection_run
                     ORDER BY id DESC
                     LIMIT %s
@@ -185,8 +198,8 @@ class SelectionRepository:
         with self._read_connect() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
-                    """
-                    SELECT *
+                    f"""
+                    SELECT {self.RUN_SUMMARY_COLUMNS}
                     FROM selection_run
                     WHERE active_idempotency_key=%s
                       AND status IN ('queued', 'running')
@@ -655,54 +668,19 @@ class SelectionRepository:
                 if str(value).strip()
             }
         )
-        realtime_filter_sql = ""
+        if len(normalized_batch_ids) > 1:
+            raise ValueError("selection requires one realtime batch, not a union")
+        realtime_filter_sql = realtime_moneyflow_filter_sql = ""
         realtime_params: list[Any] = []
-        if decision_as_of is not None:
-            realtime_filter_sql = """
-              AND realtime.trade_date = %s
-              AND realtime.quote_time <= %s
-              AND realtime.received_at <= %s
-              AND realtime.updated_at <= %s
-              AND COALESCE(realtime.is_stale, 0) = 0
-            """
-            realtime_params.extend(
-                [decision_date, decision_as_of, decision_as_of, decision_as_of]
-            )
-        elif use_realtime:
-            realtime_filter_sql = """
-              AND realtime.trade_date = CURRENT_DATE
-              AND COALESCE(realtime.is_stale, 0) = 0
-            """
-        if normalized_batch_ids:
-            placeholders = ",".join(["%s"] * len(normalized_batch_ids))
-            realtime_filter_sql += f" AND realtime.batch_id IN ({placeholders})"
-            realtime_params.extend(normalized_batch_ids)
-
-        realtime_moneyflow_filter_sql = """
-          AND realtime_mf.trade_date = (SELECT MAX(trade_date) FROM stock_realtime_moneyflow_snapshot)
-          AND realtime_mf.quote_time >= DATE_SUB(
-              (SELECT MAX(quote_time) FROM stock_realtime_moneyflow_snapshot),
-              INTERVAL 20 MINUTE
-          )
-        """
         realtime_moneyflow_params: list[Any] = []
-        if decision_as_of is not None:
-            realtime_moneyflow_filter_sql = """
-              AND realtime_mf.trade_date = (
-                  SELECT MAX(trade_date)
-                  FROM stock_realtime_moneyflow_snapshot
-                  WHERE quote_time <= %s AND created_at <= %s AND updated_at <= %s
-              )
-              AND realtime_mf.quote_time <= %s
-              AND realtime_mf.created_at <= %s
-              AND realtime_mf.updated_at <= %s
-              AND realtime_mf.quote_time >= DATE_SUB((
-                  SELECT MAX(quote_time)
-                  FROM stock_realtime_moneyflow_snapshot
-                  WHERE quote_time <= %s AND created_at <= %s AND updated_at <= %s
-              ), INTERVAL 20 MINUTE)
-            """
-            realtime_moneyflow_params = [decision_as_of] * 9
+        if use_realtime:
+            quote_sql, realtime_params = quote_window_sql(
+                decision_as_of,
+                pinned_batch_id=normalized_batch_ids[0] if normalized_batch_ids else None,
+            )
+            flow_sql, realtime_moneyflow_params = moneyflow_window_sql(decision_as_of)
+            realtime_filter_sql = f" AND {quote_sql}"
+            realtime_moneyflow_filter_sql = f" AND {flow_sql}"
 
         popularity_filter_sql = ""
         popularity_params: list[Any] = []
@@ -823,9 +801,11 @@ class SelectionRepository:
             realtime_mf.net_amount AS realtime_mf_net,
             realtime_mf.amount AS realtime_mf_amount,
             realtime_mf.turnover_rate AS realtime_mf_turnover_rate,
-            realtime_mf.quote_time AS realtime_mf_quote_time,
+            realtime_mf.provider_observed_at AS realtime_mf_quote_time,
+            realtime_mf.quote_time AS realtime_mf_collection_time,
+            realtime_mf.batch_id AS realtime_mf_batch_id,
             realtime_mf.trade_date AS realtime_mf_trade_date,
-            realtime_mf.created_at AS realtime_mf_received_at,
+            realtime_mf.received_at AS realtime_mf_received_at,
             realtime_mf.source AS realtime_mf_source,
             realtime_mf.source_unit AS realtime_mf_source_unit,
             pop.source AS popularity_source,
@@ -1018,3 +998,39 @@ class SelectionRepository:
                 cursor.execute(run_dedupe_sql, (run_id,))
                 for _, trade_date, strategy_id, _strategy_version, code, *_ in payload:
                     cursor.execute(tracking_dedupe_sql, (trade_date, strategy_id, code))
+
+    def load_trade_plan_history(
+        self, cutoffs: dict[str, str], *, decision_as_of: Any = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Bound each indexed (code, trade_date) read without scanning the whole market.
+
+        Materialization injects the active consistent-read connection. Never
+        retry its failures against another transaction or a later snapshot.
+        """
+        if not cutoffs:
+            return {}
+        known = " AND updated_at <= %s" if decision_as_of is not None else ""
+        branch = f"""
+            SELECT code, trade_date, open, high, low, close, amount FROM (
+                SELECT code, trade_date, open, high, low, close, amount
+                FROM daily_kline
+                WHERE code = %s AND trade_date <= %s{known}
+                ORDER BY trade_date DESC LIMIT 40
+            ) AS recent
+        """
+        grouped: dict[str, list[dict[str, Any]]] = {code: [] for code in cutoffs}
+        pairs = list(cutoffs.items())
+        with self._read_connect() as conn, conn.cursor() as cursor:
+            for start in range(0, len(pairs), 100):
+                batch = pairs[start:start + 100]
+                params: list[Any] = []
+                for code, cutoff in batch:
+                    params.extend([code, cutoff])
+                    if decision_as_of is not None:
+                        params.append(decision_as_of)
+                cursor.execute(" UNION ALL ".join([branch] * len(batch)), params)
+                for row in cursor.fetchall():
+                    grouped[row["code"]].append(row)
+        for rows in grouped.values():
+            rows.sort(key=lambda row: row["trade_date"])
+        return grouped

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import gzip
 import hashlib
 import json
@@ -267,6 +266,7 @@ def create_backup(
 
 
 def main() -> None:
+    from app.shared.file_lock import lock_until_close
     from app.shared.settings import mysql_settings
 
     parser = argparse.ArgumentParser(
@@ -289,7 +289,7 @@ def main() -> None:
     lock_path = output_dir / ".database-backup.lock"
     with lock_path.open("a+", encoding="utf-8") as lock_file:
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_until_close(lock_file, blocking=False)
         except BlockingIOError as exc:
             raise SystemExit("another database backup is already running") from exc
         result = create_backup(

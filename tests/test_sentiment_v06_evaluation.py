@@ -12,6 +12,81 @@ from app.stock_selection.sentiment_v06_evaluation import (
 
 
 class SentimentV06EvaluationProtocolTests(unittest.TestCase):
+    def _simulate_visibility(self, **overrides):
+        args = {
+            "decision_as_of": "2026-12-08 14:30:00",
+            "first_visible_at": "2026-12-08 14:30:45",
+            "valid_until": "2026-12-08 14:35:00",
+            "entry_quotes": [
+                {"quote_time": "2026-12-08 14:31:00", "received_at": "2026-12-08 14:31:01",
+                 "latest_price": 100, "volume": 1000, "code": "sh.600001"},
+            ],
+            "daily_bars": [
+                dict(code="sh.600001", trade_date=f"2026-12-{day:02d}", open=100, close=101,
+                     low=low, high=high, prev_close=100, volume=1000)
+                for day, high, low in [(8, 108, 92), (9, 102, 99), (10, 102, 99)]
+            ],
+            "observed_through": "2026-12-10 15:00:00",
+        }
+        change = overrides.pop("edit", None)
+        if change:
+            change(args["daily_bars"])
+        return simulate_sentiment_v06_execution(**{**args, **overrides})
+
+    def test_close_and_bar_publication_must_both_be_observable(self):
+        for observed in ("2026-12-10 10:00:00", "2026-12-10T06:59:59Z"):
+            result = self._simulate_visibility(observed_through=observed)
+            self.assertEqual(result["status"], "pending_horizon")
+            self.assertNotIn("exit_price", result)
+        late = self._simulate_visibility(
+            edit=lambda rows: rows[-1].update(received_at="2026-12-10 15:01:00"))
+        self.assertEqual(late["status"], "pending_horizon")
+        later = self._simulate_visibility(
+            edit=lambda rows: rows[1].update(received_at="2026-12-10 15:01:00"),
+            horizon_trade_days=1)
+        self.assertEqual(later["status"], "pending_horizon")
+        self.assertEqual(self._simulate_visibility(observed_through="bad")["status"], "data_failed")
+
+    def test_late_display_cannot_backfill_an_earlier_entry(self):
+        result = self._simulate_visibility(first_visible_at="2026-12-08 14:32:00")
+        self.assertEqual(result["status"], "unfilled")
+        self.assertFalse(any(event["executable"] for event in result["events"]))
+        midday = self._simulate_visibility(
+            decision_as_of="2026-12-08 11:29:59", first_visible_at="2026-12-08 11:30:00",
+            valid_until="2026-12-08 11:35:00",
+            entry_quotes=[{"quote_time": "2026-12-08 11:31:00",
+                           "received_at": "2026-12-08 11:31:02", "latest_price": 100}])
+        self.assertEqual(midday["status"], "unfilled")
+
+    def test_missing_path_and_missing_market_day_are_not_imputed(self):
+        result = self._simulate_visibility()
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["net_return_pct"], .75)
+        self.assertIsNone(result["mae_pct"])
+        self.assertIsNone(result["mfe_pct"])
+        result = self._simulate_visibility(edit=lambda rows: rows.pop(1), horizon_trade_days=1)
+        self.assertEqual(result["status"], "pending_horizon")
+
+    def test_only_holding_window_contributes_to_excursions(self):
+        def edit(rows):
+            rows[0]["post_entry_window"] = {
+                "start": "2026-12-08 14:31:00", "end": "2026-12-08 15:00:00",
+                "received_at": "2026-12-08 15:01:00", "complete": True, "high": 101, "low": 99,
+            }
+            rows[1]["sell_blocked"] = True
+            rows[2].update(open=97, high=109, low=91)
+        result = self._simulate_visibility(edit=edit, horizon_trade_days=1)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["exit_price"], 97)
+        self.assertEqual(result["mae_pct"], -3)
+        self.assertEqual(result["mfe_pct"], 2)
+
+    def test_zero_volume_or_missing_limit_basis_cannot_exit(self):
+        zero = self._simulate_visibility(edit=lambda rows: rows[-1].update(volume=0))
+        self.assertEqual(zero["status"], "holding_blocked")
+        no_basis = self._simulate_visibility(edit=lambda rows: rows[-1].pop("prev_close"))
+        self.assertEqual(no_basis["status"], "pending_horizon")
+
     def test_protocol_is_checksum_locked_and_not_automatically_active(self):
         spec = load_sentiment_v06_evaluation_spec()
 

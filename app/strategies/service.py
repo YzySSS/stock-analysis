@@ -10,6 +10,8 @@ from app.shared.instrument_policy import SUPPORTED_SELECTION_INSTRUMENT_TYPES, r
 from app.shared.strategy_loader import StrategyLoader, StrategyRegistryError
 from app.stock_selection.deepseek_sentiment_rerank import DeepSeekSentimentReranker
 from app.stock_selection.selector import SENTIMENT_STRATEGY_IDS, StockSelector
+from app.stock_selection.repository import SelectionRepository
+from app.stock_selection.signal_contract import recorded_selection
 from app.data_ingestion.news_provider import NewsAggregator
 from app.stock_selection.sentiment_refresh import refresh_sentiment_candidates
 from app.stock_selection.sentiment_snapshot import SentimentCandidateSnapshotRepository
@@ -287,7 +289,9 @@ class StrategyService:
             "input_snapshot_id": snapshot.snapshot_id,
             "ai_mode": manifest.get("ai_mode") or "local_core",
             "data_freshness": {
-                "status": "published",
+                "status": manifest.get("freshness_status") or "published",
+                "decision_clock_mode": manifest.get("decision_clock_mode"),
+                "trade_date": str(manifest["trade_date"]) if manifest.get("trade_date") else None,
                 "decision_as_of": str(manifest.get("decision_as_of")) if manifest.get("decision_as_of") else None,
                 "published_at": str(manifest.get("published_at")) if manifest.get("published_at") else None,
                 "coverage_ratio": float(manifest.get("coverage_ratio") or 0),
@@ -913,9 +917,12 @@ class StrategyService:
         )
 
         if (
-            self._sentiment_read_model_enabled()
+            (input_snapshot_id or final_strategy_id == "a_share_sentiment_v06"
+             or self._sentiment_read_model_enabled())
             and final_strategy_id in SENTIMENT_STRATEGY_IDS
         ):
+            if market_board not in (None, "", "all"):
+                raise ValueError("已发布快照只支持全市场，不支持板块重排")
             return self._published_sentiment_result(
                 strategy_meta=strategy_meta,
                 serialized_meta=serialized_meta,
@@ -1064,9 +1071,16 @@ class StrategyService:
         item: Dict[str, Any],
         run_id: Optional[str] = None,
         score_threshold: Optional[float] = None,
+        input_snapshot_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         strategy_meta = self.get_strategy_meta(strategy_id)
         self.require_runtime_ready(strategy_id, instrument_type="stock")
+        if not run_id:
+            raise ValueError("保存观察必须指定原始选股任务")
+        item, score_threshold = recorded_selection(
+            SelectionRepository().get_run(run_id), run_id=run_id, strategy_id=strategy_id,
+            version=str(strategy_meta["version"]), submitted=item, snapshot_id=input_snapshot_id,
+        )
 
         overrides = {}
         if score_threshold is not None:

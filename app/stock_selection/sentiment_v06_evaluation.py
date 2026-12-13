@@ -5,12 +5,12 @@ import hashlib
 import json
 import math
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from app.shared.market_clock import to_shanghai_wall_clock
+from app.shared.market_clock import SHANGHAI_TZ, to_shanghai_wall_clock
 
 
 SPEC_PATH = (
@@ -139,6 +139,8 @@ def _sell_block_reason(bar: Mapping[str, Any]) -> str | None:
         return "suspended_or_no_quote"
     if bool(bar.get("sell_blocked") or bar.get("limit_down_untradable")):
         return "sell_blocked_limit_down"
+    if "volume" in bar and (_number(bar["volume"]) or 0) <= 0:
+        return "suspended_or_no_quote"
     open_price = _number(bar.get("open"))
     high = _number(bar.get("high"))
     low = _number(bar.get("low"))
@@ -149,7 +151,7 @@ def _sell_block_reason(bar: Mapping[str, Any]) -> str | None:
         return "suspended_or_no_quote"
     prev_close = _number(bar.get("prev_close"))
     if prev_close is None or prev_close <= 0:
-        return None
+        return "missing_price_limit_basis"
     limit_price = prev_close * (1.0 - _limit_rate(
         str(bar.get("code") or ""), str(bar.get("name") or "")
     ) / 100.0)
@@ -165,6 +167,8 @@ def _sell_block_reason(bar: Mapping[str, Any]) -> str | None:
 def _buy_block_reason(quote: Mapping[str, Any]) -> str | None:
     if bool(quote.get("buy_blocked") or quote.get("limit_up_untradable")):
         return "buy_blocked_limit_up"
+    if "volume" in quote and (_number(quote["volume"]) or 0) <= 0:
+        return "suspended_or_no_quote"
     price = _number(quote.get("latest_price", quote.get("price")))
     open_price = _number(quote.get("open_price", quote.get("open")))
     high = _number(quote.get("high_price", quote.get("high")))
@@ -196,6 +200,8 @@ def simulate_sentiment_v06_execution(
     daily_bars: Sequence[Mapping[str, Any]],
     horizon_trade_days: int = 3,
     observed_through: Any = None,
+    first_visible_at: Any = None,
+    trading_sessions: Sequence[date] | None = None,
 ) -> dict[str, Any]:
     """Simulate the frozen V0.6 execution contract without inventing fills.
 
@@ -206,8 +212,13 @@ def simulate_sentiment_v06_execution(
 
     decision = _datetime(decision_as_of)
     expiry = _datetime(valid_until)
-    observed_time = _datetime(observed_through)
-    if decision is None or expiry is None or horizon_trade_days < 1:
+    observed_time = (_datetime(observed_through) if observed_through is not None
+                     else to_shanghai_wall_clock(datetime.now(SHANGHAI_TZ)))
+    # Legacy research fixtures use decision time as the visibility proxy. This
+    # is explicitly disclosed; a caller with publication evidence must pass it.
+    visible = _datetime(first_visible_at) if first_visible_at is not None else decision
+    if (decision is None or expiry is None or observed_time is None or visible is None
+            or visible < decision or expiry < decision or horizon_trade_days < 1):
         return {
             "status": "data_failed",
             "terminal": True,
@@ -218,15 +229,14 @@ def simulate_sentiment_v06_execution(
     events: list[dict[str, Any]] = []
     entry: dict[str, Any] | None = None
     execution_spec = load_sentiment_v06_evaluation_spec()["execution"]
-    observation_cutoff = (
-        min(expiry, observed_time) if observed_time is not None else expiry
-    )
-    minimum_entry_time = decision + timedelta(
-        seconds=max(int(execution_spec.get("minimum_entry_delay_seconds") or 0), 0)
+    observation_cutoff = min(expiry, observed_time)
+    minimum_entry_time = max(
+        visible,
+        decision + timedelta(seconds=int(execution_spec["minimum_entry_delay_seconds"])),
     )
     for raw in sorted(
         (dict(row) for row in entry_quotes),
-        key=lambda row: str(row.get("quote_time") or ""),
+        key=lambda row: _datetime(row.get("quote_time")) or datetime.max,
     ):
         quote_time = _datetime(raw.get("quote_time"))
         received_at = _datetime(raw.get("received_at"))
@@ -234,6 +244,11 @@ def simulate_sentiment_v06_execution(
             quote_time is None
             or received_at is None
             or quote_time <= decision
+            or quote_time.date() != decision.date()
+            or quote_time.weekday() >= 5
+            or (trading_sessions is not None and quote_time.date() not in trading_sessions)
+            or not (time(9, 30) <= quote_time.time() <= time(11, 30)
+                    or time(13) <= quote_time.time() < time(14, 57))
             or quote_time > observation_cutoff
             or received_at > observation_cutoff
             or received_at < quote_time
@@ -270,7 +285,7 @@ def simulate_sentiment_v06_execution(
             break
 
     if entry is None:
-        expired = observed_time is not None and observed_time >= expiry
+        expired = observed_time >= expiry
         return {
             "status": "unfilled" if expired else "pending_entry",
             "terminal": expired,
@@ -279,26 +294,43 @@ def simulate_sentiment_v06_execution(
         }
 
     entry_date = entry["_quote_time"].date()
-    bars = sorted(
-        (
-            {**dict(row), "_trade_date": parsed_date}
-            for row in daily_bars
-            if (parsed_date := _date(row.get("trade_date"))) is not None
-            and parsed_date >= entry_date
-            and (observed_time is None or parsed_date <= observed_time.date())
-        ),
-        key=lambda row: row["_trade_date"],
-    )
-    deduped_bars: list[dict[str, Any]] = []
-    for bar in bars:
-        if not deduped_bars or deduped_bars[-1]["_trade_date"] != bar["_trade_date"]:
-            deduped_bars.append(bar)
-    bars = deduped_bars
-    if not bars or bars[0]["_trade_date"] != entry_date:
+    # Daily bars are end-of-session observations even if supplied early. A
+    # delayed publication must not shift the intended horizon to a later bar.
+    bars_by_date: dict[date, dict[str, Any]] = {}
+    for row in daily_bars:
+        day = _date(row.get("trade_date"))
+        if day is None or day < entry_date or day.weekday() >= 5:
+            continue
+        close_at = datetime.combine(day, time(15))
+        if close_at > observed_time:
+            continue
+        received = _datetime(row.get("received_at")) if "received_at" in row else close_at
+        if received is None or not close_at <= received <= observed_time:
+            continue
+        if row.get("code") and entry.get("code") and row["code"] != entry["code"]:
+            continue
+        bars_by_date.setdefault(day, {**row, "_trade_date": day})
+    # Without an exchange calendar use a conservative weekday sequence. A
+    # missing weekday (possibly a holiday) remains pending rather than silently
+    # advancing the clock to the next available stock bar.
+    if trading_sessions is not None:
+        sessions = sorted({day for day in trading_sessions if day >= entry_date})
+    else:
+        sessions = []
+        day = entry_date
+        while day in bars_by_date:
+            sessions.append(day)
+            day += timedelta(days=3 if day.weekday() == 4 else 1)
+    bars = []
+    for day in sessions:
+        if day not in bars_by_date:
+            break
+        bars.append(bars_by_date[day])
+    if not bars:
         return {
-            "status": "data_failed",
-            "terminal": True,
-            "reason": "entry_session_bar_missing",
+            "status": "pending_horizon",
+            "terminal": False,
+            "reason": "entry_session_bar_not_visible",
             "entry_trade_date": entry_date.isoformat(),
             "entry_price": entry["_price"],
             "events": events,
@@ -336,6 +368,15 @@ def simulate_sentiment_v06_execution(
     for index in range(target_index, len(bars)):
         bar = bars[index]
         block_reason = _sell_block_reason(bar)
+        if block_reason == "missing_price_limit_basis":
+            return {
+                "status": "pending_horizon",
+                "terminal": False,
+                "reason": block_reason,
+                "entry_trade_date": entry_date.isoformat(),
+                "entry_price": entry["_price"],
+                "events": events,
+            }
         if block_reason:
             events.append(
                 {
@@ -388,14 +429,42 @@ def simulate_sentiment_v06_execution(
             "events": events,
         }
 
-    path = bars[: exit_index + 1]
-    highs = [value for row in path if (value := _number(row.get("high"))) is not None]
-    lows = [value for row in path if (value := _number(row.get("low"))) is not None]
     entry_price = float(entry["_price"])
+    # Only a complete, time-bounded minute rollup can describe the entry
+    # session. A delayed opening exit contributes its fill, never that day's
+    # later high/low. Unknown excursions are not zeroes.
+    window = bars[0].get("post_entry_window") or {}
+    if not isinstance(window, Mapping):
+        window = {}
+    entry_close = datetime.combine(entry_date, time(15))
+    window_high, window_low = _number(window.get("high")), _number(window.get("low"))
+    path_complete = (
+        window.get("complete") is True
+        and _datetime(window.get("start")) == entry["_quote_time"]
+        and _datetime(window.get("end")) == entry_close
+        and entry_close <= (_datetime(window.get("received_at")) or datetime.min) <= observed_time
+        and window_low is not None and window_high is not None
+        and entry_low <= window_low <= entry_price <= window_high <= entry_high
+    )
+    highs, lows = [entry_price, exit_price], [entry_price, exit_price]
+    if path_complete:
+        highs.append(window_high)
+        lows.append(window_low)
+        path_end = exit_index + 1 if exit_index == target_index else exit_index
+        for bar in bars[1:path_end]:
+            high, low = _number(bar.get("high")), _number(bar.get("low"))
+            if high is None or low is None or not 0 < low <= high:
+                path_complete = False
+                break
+            highs.append(high)
+            lows.append(low)
     gross_return = (exit_price / entry_price - 1.0) * 100.0
     cost_pct = float(execution_spec["default_round_trip_cost_pct"])
     return {
         "status": "complete",
+        "methodology_version": "sentiment_v06_visible_path_v2",
+        "visibility_basis": "first_visible_at" if first_visible_at is not None else "decision_proxy",
+        "calendar_basis": "trading_sessions" if trading_sessions is not None else "weekday_proxy",
         "terminal": True,
         "reason": "first_executable_exit_after_horizon",
         "entry_trade_date": entry_date.isoformat(),
@@ -411,11 +480,12 @@ def simulate_sentiment_v06_execution(
             execution_spec.get("round_trip_cost_includes_slippage")
         ),
         "mfe_pct": round((max(highs) / entry_price - 1.0) * 100.0, 6)
-        if highs
+        if path_complete
         else None,
         "mae_pct": round((min(lows) / entry_price - 1.0) * 100.0, 6)
-        if lows
+        if path_complete
         else None,
+        "path_risk_status": "complete" if path_complete else "incomplete_holding_path",
         "events": events,
     }
 

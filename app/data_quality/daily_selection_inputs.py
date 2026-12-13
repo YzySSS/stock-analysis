@@ -37,6 +37,8 @@ def flow_clock_context(row: Mapping[str, Any] | None, decision: datetime) -> dic
     row = row or {}
     quote, persisted = _clock(row.get('quote_time')), _clock(row.get('updated_at'))
     created = _clock(row.get('created_at'))
+    received = _clock(row.get('received_at'))
+    observed = _clock(row.get('provider_observed_at'))
     state = 'current_collection'
     if not row:
         state = 'missing'
@@ -50,15 +52,22 @@ def flow_clock_context(row: Mapping[str, Any] | None, decision: datetime) -> dic
         state = 'collection_expired'
     elif persisted < quote:
         state = 'invalid_clock_order'
+    elif received and (received < quote or received > decision):
+        state = 'invalid_receipt_clock'
+    elif observed and (not received or observed > received or observed.date() != decision.date()):
+        state = 'invalid_source_clock'
     return {'contract': CONTRACT, 'status': state,
             'usable': state == 'current_collection',
             'collection_time': str(quote) if quote else None,
             'collection_time_basis': 'collector_request_time',
-            'provider_observed_at': None, 'provider_time_verified': False,
-            'received_at': None, 'last_persisted_at': str(persisted) if persisted else None,
+            'provider_observed_at': str(observed) if observed else None,
+            'provider_time_verified': observed is not None and state == 'current_collection',
+            'received_at': str(received) if received else None,
+            'batch_id': row.get('batch_id'),
+            'last_persisted_at': str(persisted) if persisted else None,
             'last_persisted_at_basis': 'snapshot.updated_at',
             'collection_trade_date': str(row['trade_date'])[:10] if row.get('trade_date') else None,
-            'provider_trade_date': None,
+            'provider_trade_date': str(observed.date()) if observed else None,
             'fallback': None if state == 'current_collection' else 'daily_check_required',
             'note': '盘中采集时间，非上游行情时钟' if state == 'current_collection' else '盘中资金缺失或过期，日频可用性待核验'}
 
@@ -81,7 +90,8 @@ class DailySelectionRepository:
         # persistence clock instead of interpreting first insertion as receipt.
         with self.base._read_connect() as conn:
             with conn.cursor() as cursor:
-                cursor.execute('SELECT code,trade_date,quote_time,created_at,updated_at '
+                cursor.execute('SELECT code,trade_date,quote_time,created_at,updated_at,'
+                               'batch_id,received_at,provider_observed_at '
                                'FROM stock_realtime_moneyflow_snapshot LIMIT 8001')
                 clocks = cursor.fetchall() or []
         if len(clocks) > 8000:
@@ -108,9 +118,8 @@ class DailySelectionRepository:
             if not context['usable']:
                 for field in MONEY_FIELDS:
                     row['realtime_mf_' + field] = None
-            # Exact network receipt was not stored in this schema. Do not rename
-            # insertion/update time as receipt, even for fresh collections.
-            row['realtime_mf_received_at'] = None
+            # Rows before migration 0041 have no receipt timestamp.
+            row['realtime_mf_received_at'] = context['received_at'] if context['usable'] else None
         return rows
 
     def load_market_opinion_rows(self, **kwargs: Any):

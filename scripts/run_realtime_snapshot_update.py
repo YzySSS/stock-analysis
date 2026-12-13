@@ -22,11 +22,13 @@ from app.shared.db import mysql_conn
 from app.shared.mysql_lock import acquire_mysql_advisory_lock, release_mysql_advisory_lock
 from app.display_cache.events import TaskRunLogger
 from app.data_ingestion.realtime_lifecycle import ensure_intraday_hot_partition
+from app.data_ingestion.providers.adapters.local import SPOT as SOURCE
+from app.data_ingestion.providers.executor import failure_reason
+from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
 
 TASK_NAME = "stock_realtime_snapshot_update"
 LOCK_NAME = "stock_realtime_snapshot_update_lock"
 STATE_FILE = PROJECT_ROOT / "logs" / "realtime_snapshot_state.json"
-SOURCE = "akshare_stock_zh_a_spot"
 STALE_AFTER_SECONDS = 180
 
 
@@ -134,17 +136,19 @@ def to_int(value: Any) -> int | None:
     return int(num) if num is not None else None
 
 
-def parse_quote_datetime(value: Any, fallback: datetime) -> datetime:
-    raw = str(value or "").strip()
+def parse_quote_datetime(value: Any, received_at: datetime) -> datetime | None:
+    """A time-only provider field supplies the clock; receipt supplies only its date."""
+    raw = str(value).strip()
     for fmt in ["%Y-%m-%d %H:%M:%S", "%H:%M:%S", "%H:%M"]:
         try:
             parsed = datetime.strptime(raw, fmt)
-            if fmt.startswith("%Y"):
-                return parsed
-            return datetime.combine(fallback.date(), parsed.time())
-        except Exception:
-            pass
-    return fallback
+        except ValueError:
+            continue
+        observed = parsed if fmt.startswith("%Y") else datetime.combine(received_at.date(), parsed.time())
+        if observed.date() != received_at.date() or observed > received_at:
+            return None
+        return observed
+    return None
 
 
 def minute_floor(dt: datetime) -> datetime:
@@ -268,12 +272,16 @@ def fetch_spot_rows(
 
 def convert_rows(df, now: datetime) -> list[RealtimeRow]:
     rows: list[RealtimeRow] = []
+    if df is None:
+        return rows
     for _, item in df.iterrows():
         code = normalize_code(item.get("代码"))
         if not code:
             continue
         quote_dt = parse_quote_datetime(item.get("时间戳"), now)
-        freshness_seconds = max(int((now - quote_dt).total_seconds()), 0)
+        if quote_dt is None:
+            continue
+        freshness_seconds = math.ceil((now - quote_dt).total_seconds())
         rows.append(
             RealtimeRow(
                 code=code,
@@ -302,8 +310,8 @@ def convert_rows(df, now: datetime) -> list[RealtimeRow]:
 
 
 def save_rows(rows: list[RealtimeRow], batch_id: str) -> dict:
-    if not rows:
-        return {"snapshot_rows": 0, "intraday_rows": 0, "deleted_old_rows": 0, "retention_deferred": True}
+    if not any(not row.is_stale and (row.latest_price or 0) > 0 for row in rows):
+        raise ValueError("empty or entirely stale/unpriced realtime batch; previous snapshot retained")
 
     created_partitions: list[str] = []
     for trade_date in sorted({row.trade_date for row in rows if row.trade_date}):
@@ -448,7 +456,7 @@ def main() -> None:
     args = parser.parse_args()
 
     now = datetime.now()
-    run_id = f"realtime_snapshot_{now.strftime('%Y%m%d_%H%M%S')}"
+    run_id = f"realtime_snapshot_{now.strftime('%Y%m%d_%H%M%S_%f')}"
     logger = TaskRunLogger()
     state = load_state()
 
@@ -475,14 +483,24 @@ def main() -> None:
         logger.start(TASK_NAME, run_id, {"retention_days": args.retention_days, "state": state})
         import akshare as ak
 
-        df = fetch_spot_rows(
-            ak,
-            args.fetch_attempts,
-            args.fetch_retry_seconds,
-            args.fetch_timeout_seconds,
-            quiet_source_output=not args.show_source_progress,
+        mode = routing("quote")
+        requested_at = datetime.now()
+        try:
+            df = fetch_spot_rows(
+                ak,
+                args.fetch_attempts,
+                args.fetch_retry_seconds,
+                args.fetch_timeout_seconds,
+                quiet_source_output=not args.show_source_progress,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"quote source unavailable: {failure_reason(exc)}") from None
+        received_at = datetime.now()
+        rows, audit = route_frame(
+            provider=SOURCE, batch_id=run_id, frame=df, mode=mode,
+            requested_at=requested_at, received_at=received_at, storage_type=RealtimeRow,
+            legacy_rows=convert_rows(df, received_at) if mode != "standard" else None,
         )
-        rows = convert_rows(df, datetime.now())
         db_result = save_rows(rows, batch_id=run_id)
         elapsed = round(time.time() - started, 2)
         state = mark_success(state, datetime.now())
@@ -491,6 +509,9 @@ def main() -> None:
             "run_id": run_id,
             "status": "success",
             "rows": len(rows),
+            "rejected_rows": len(df) - len(rows),
+            "source_audit": audit,
+            "stale_rows": sum(row.is_stale for row in rows),
             "elapsed_seconds": elapsed,
             "latest_quote_time": latest_quote_time,
             "retention_days": args.retention_days,
@@ -504,6 +525,7 @@ def main() -> None:
         payload = {
             "run_id": run_id,
             "status": "failed",
+            "source_audit": exc.audit if isinstance(exc, RejectedBatch) else None,
             "elapsed_seconds": elapsed,
             "error_type": type(exc).__name__,
             "error": str(exc)[:500],

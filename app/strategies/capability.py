@@ -5,7 +5,7 @@ import time
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, Optional
 
-from app.shared.db import mysql_conn
+from app.shared.db import mysql_read_conn
 from app.shared.instrument_policy import (
     STOCK_DAILY_COMPLETENESS_LOOKBACK_DAYS,
     STOCK_DAILY_COMPLETENESS_RATIO,
@@ -16,6 +16,31 @@ from app.stock_selection.dataset_scope import (
     required_dataset_code_prefixes,
     sql_code_prefix_filter,
 )
+
+
+LATEST_PUBLISHED_SQL = """
+SELECT
+    manifest.snapshot_id,
+    manifest.strategy_id,
+    manifest.strategy_version,
+    manifest.trade_date,
+    manifest.decision_as_of,
+    manifest.candidate_count,
+    manifest.coverage_ratio,
+    manifest.published_at
+FROM sentiment_candidate_snapshot_manifest manifest
+INNER JOIN (
+    SELECT id AS latest_id, ROW_NUMBER() OVER (
+        PARTITION BY strategy_id, strategy_version
+        ORDER BY decision_as_of DESC, published_at DESC, id DESC
+    ) AS position_no
+    FROM sentiment_candidate_snapshot_manifest
+    WHERE status='ready'
+      AND quality_status='passed'
+      AND published_at IS NOT NULL
+      AND published_at <= NOW() AND decision_as_of <= published_at
+) latest ON latest.latest_id=manifest.id AND latest.position_no=1
+"""
 
 
 class StrategyCapabilityService:
@@ -40,6 +65,11 @@ class StrategyCapabilityService:
         self.loader = loader or StrategyLoader()
         self._dataset_snapshot_override = dataset_snapshot
 
+    @classmethod
+    def invalidate_dataset_snapshot(cls) -> None:
+        with cls._cache_lock:
+            cls._dataset_cache = None
+
     def get_dataset_snapshot(self) -> Dict[str, Any]:
         if self._dataset_snapshot_override is not None:
             return self._dataset_snapshot_override
@@ -57,7 +87,7 @@ class StrategyCapabilityService:
 
     @staticmethod
     def _query_dataset_snapshot() -> Dict[str, Any]:
-        with mysql_conn() as conn:
+        with mysql_read_conn() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     f"""
@@ -144,28 +174,7 @@ class StrategyCapabilityService:
                 else:
                     counts["sector_opinion_rows"] = 0
 
-                cursor.execute(
-                    """
-                    SELECT
-                        manifest.snapshot_id,
-                        manifest.strategy_id,
-                        manifest.strategy_version,
-                        manifest.trade_date,
-                        manifest.decision_as_of,
-                        manifest.candidate_count,
-                        manifest.coverage_ratio,
-                        manifest.published_at
-                    FROM sentiment_candidate_snapshot_manifest manifest
-                    INNER JOIN (
-                        SELECT strategy_id, strategy_version, MAX(id) AS latest_id
-                        FROM sentiment_candidate_snapshot_manifest
-                        WHERE status='ready'
-                          AND quality_status='passed'
-                          AND published_at IS NOT NULL
-                        GROUP BY strategy_id, strategy_version
-                    ) latest ON latest.latest_id=manifest.id
-                    """
-                )
+                cursor.execute(LATEST_PUBLISHED_SQL)
                 strategy_snapshot_rows = cursor.fetchall() or []
 
         reference_trade_date = row.get("reference_trade_date")

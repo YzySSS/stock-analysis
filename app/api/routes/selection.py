@@ -43,11 +43,13 @@ class SelectionRunRequest(BaseModel):
     market_board: Optional[str] = None
     save: bool = False
     async_run: bool = True
+    refresh_snapshot: bool = False
 
 
 class SelectionSaveItemRequest(BaseModel):
     run_id: str
     strategy_id: str
+    input_snapshot_id: str | None = Field(default=None, min_length=1, max_length=96)
     score_threshold: Optional[float] = None
     item: dict
 
@@ -265,6 +267,7 @@ def run_selection(payload: SelectionRunRequest) -> dict:
                 "score_threshold": payload.score_threshold,
                 "instrument_type": instrument_type,
                 "market_board": payload.market_board,
+                "refresh_snapshot": payload.refresh_snapshot,
                 "save": payload.save,
             }
         )
@@ -274,9 +277,9 @@ def run_selection(payload: SelectionRunRequest) -> dict:
 
 
 @router.get("/selection/runs/{run_id}")
-def get_selection_run(run_id: str) -> dict:
+def get_selection_run(run_id: str, include_result: bool = True) -> dict:
     try:
-        return SelectionRunService().get_run(run_id)
+        return SelectionRunService().get_run(run_id, include_result=include_result)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -347,6 +350,7 @@ def save_selection_item(payload: SelectionSaveItemRequest) -> dict:
             strategy_id=payload.strategy_id,
             item=payload.item,
             run_id=payload.run_id,
+            input_snapshot_id=payload.input_snapshot_id,
             score_threshold=payload.score_threshold,
         )
     except ValueError as exc:

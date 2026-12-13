@@ -66,7 +66,7 @@ class StrategyDisplayTests(unittest.TestCase):
             return context, cursor
         original_context, original_cursor = fixture()
         display_context, display_cursor = fixture()
-        with patch("app.strategies.capability.mysql_conn", return_value=original_context):
+        with patch("app.strategies.capability.mysql_read_conn", return_value=original_context):
             original = StrategyCapabilityService._query_dataset_snapshot()
         with patch.object(display, "mysql_read_conn", return_value=display_context):
             projected = display._query_display_dataset_snapshot()

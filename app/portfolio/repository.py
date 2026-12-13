@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 from typing import Any, Callable
 
-from app.shared.db import mysql_conn
+from app.shared.db import mysql_conn, mysql_read_conn
 
 
 ConnectionFactory = Callable[..., AbstractContextManager]
@@ -18,6 +18,7 @@ class PortfolioRepository:
 
     def __init__(self, connection_factory: ConnectionFactory | None = None) -> None:
         self._connection_factory = connection_factory or mysql_conn
+        self._read = connection_factory or mysql_read_conn
 
     def _connect(self, *, dict_cursor: bool = True):
         return self._connection_factory(dict_cursor=dict_cursor)
@@ -30,7 +31,7 @@ class PortfolioRepository:
 
     def list_positions(self, include_inactive: bool = False) -> list[dict[str, Any]]:
         where = "" if include_inactive else "WHERE p.is_active = 1"
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     f"""
@@ -43,7 +44,7 @@ class PortfolioRepository:
                 return cursor.fetchall() or []
 
     def get_position(self, position_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     "SELECT * FROM portfolio_position WHERE id = %s LIMIT 1",
@@ -142,7 +143,7 @@ class PortfolioRepository:
             for code in final_codes
         }
 
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     f"""
@@ -295,7 +296,7 @@ class PortfolioRepository:
                 return int(cursor.lastrowid)
 
     def get_advice_run(self, run_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     "SELECT * FROM portfolio_advice_run WHERE id = %s LIMIT 1",
@@ -304,7 +305,7 @@ class PortfolioRepository:
                 return cursor.fetchone()
 
     def get_active_advice_run(self, active_idempotency_key: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
@@ -394,7 +395,7 @@ class PortfolioRepository:
                 return cursor.rowcount == 1
 
     def list_successful_advice_runs(self, limit: int) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
@@ -409,7 +410,7 @@ class PortfolioRepository:
                 return cursor.fetchall() or []
 
     def existing_outcome_horizons(self, advice_run_id: int) -> set[int]:
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
@@ -427,7 +428,7 @@ class PortfolioRepository:
         base_trade_date: str,
         limit: int,
     ) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
@@ -481,7 +482,7 @@ class PortfolioRepository:
                 )
 
     def latest_valid_advice(self, position_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
@@ -516,7 +517,7 @@ class PortfolioRepository:
         if not final_ids:
             return {}
         placeholders = self._placeholders(final_ids)
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     f"""
@@ -541,7 +542,7 @@ class PortfolioRepository:
         if not final_ids:
             return {}
         placeholders = self._placeholders(final_ids)
-        with self._connect() as conn:
+        with self._read(dict_cursor=True) as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
                     f"""

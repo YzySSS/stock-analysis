@@ -152,7 +152,9 @@ class TrackingRepository:
                 sr_inner.id AS selection_result_id,
                 dk.trade_date,
                 MAX(dk.high) AS high_price,
-                MIN(dk.low) AS low_price
+                MIN(dk.low) AS low_price,
+                MAX(dk.open) AS open_price,
+                MAX(dk.volume) AS daily_volume
             FROM target_selection target
             INNER JOIN selection_result sr_inner ON sr_inner.id = target.id
             INNER JOIN daily_kline dk FORCE INDEX (uniq_code_date)
@@ -169,7 +171,9 @@ class TrackingRepository:
                 sr_inner.id AS selection_result_id,
                 ri.trade_date,
                 MAX(ri.latest_price) AS high_price,
-                MIN(ri.latest_price) AS low_price
+                MIN(ri.latest_price) AS low_price,
+                NULL AS open_price,
+                NULL AS daily_volume
             FROM target_selection target
             INNER JOIN selection_result sr_inner ON sr_inner.id = target.id
             INNER JOIN stock_realtime_intraday_tracked ri
@@ -185,7 +189,13 @@ class TrackingRepository:
                 selection_result_id,
                 MAX(high_price) AS max_high,
                 MIN(low_price) AS min_low,
-                COUNT(DISTINCT trade_date) AS trade_day_count
+                COUNT(DISTINCT trade_date) AS trade_day_count,
+                JSON_ARRAYAGG(
+                    CASE WHEN open_price IS NOT NULL THEN JSON_OBJECT(
+                        'trade_date', trade_date, 'open', open_price,
+                        'high', high_price, 'low', low_price, 'volume', daily_volume
+                    ) END
+                ) AS daily_exit_path
             FROM period_price
             GROUP BY selection_result_id
         )
@@ -209,6 +219,7 @@ class TrackingRepository:
             period_dk.max_high AS period_max_high,
             period_dk.min_low AS period_min_low,
             period_dk.trade_day_count AS trade_day_count,
+            period_dk.daily_exit_path AS daily_exit_path,
             COALESCE(metadata_selected_dk.trade_date, latest_dk.trade_date) AS metric_trade_date,
             latest_dk.trade_date AS latest_trade_date,
             latest_dk.close AS daily_current_price,
@@ -256,7 +267,8 @@ class TrackingRepository:
                     placeholders = ",".join(["%s"] * len(dates))
                     daily_sql = """
                     SELECT sr_inner.id AS selection_result_id, d.trade_date,
-                           d.max_price AS high_price, d.min_price AS low_price
+                           d.max_price AS high_price, d.min_price AS low_price,
+                           NULL AS open_price, NULL AS daily_volume
                     FROM target_selection target
                     INNER JOIN selection_result sr_inner ON sr_inner.id=target.id
                     INNER JOIN tracking_minute_daily d

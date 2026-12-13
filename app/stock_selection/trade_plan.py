@@ -4,7 +4,7 @@ import math
 from datetime import datetime
 from typing import Any, Dict, Optional
 
-from app.shared.db import mysql_conn
+from app.shared.db import mysql_read_conn
 
 
 SENTIMENT_MAX_STOP_LOSS_PCT = 5.0
@@ -60,32 +60,37 @@ def _atr(rows: list[dict[str, Any]], days: int = 14) -> Optional[float]:
 
 
 def _fetch_technical_rows(code: str | None, trade_date: str | None = None) -> list[dict[str, Any]]:
-    if not code:
+    if not code or not trade_date:
         return []
     sql = """
         SELECT trade_date, open, high, low, close, amount
         FROM daily_kline
-        WHERE code = %s
+        WHERE code = %s AND trade_date <= %s
+        ORDER BY trade_date DESC LIMIT 40
     """
-    params: list[Any] = [code]
-    if trade_date:
-        sql += " AND trade_date <= %s"
-        params.append(trade_date)
-    sql += " ORDER BY trade_date DESC LIMIT 40"
     try:
-        with mysql_conn() as conn:
+        with mysql_read_conn() as conn:
             with conn.cursor() as cursor:
-                cursor.execute(sql, params)
+                cursor.execute(sql, [code, trade_date])
                 rows = cursor.fetchall()
     except Exception:
         return []
     return list(reversed(rows or []))
 
 
-def _technical_context(item: Dict[str, Any], raw_metrics: Dict[str, Any], entry_price: float) -> Dict[str, Any]:
+def _technical_context(
+    item: Dict[str, Any],
+    raw_metrics: Dict[str, Any],
+    entry_price: float,
+    technical_rows: list[dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
     code = item.get("code") or raw_metrics.get("code")
     trade_date = raw_metrics.get("selected_price_trade_date") or raw_metrics.get("trade_date") or item.get("trade_date")
-    rows = _fetch_technical_rows(str(code), str(trade_date) if trade_date else None) if code else []
+    # [] is a completed batch read with no history. Only standalone callers
+    # may request a separate read by omitting technical_rows.
+    rows = technical_rows
+    if rows is None:
+        rows = _fetch_technical_rows(str(code), str(trade_date)) if code and trade_date else []
     closes = [_to_float(row.get("close")) for row in rows]
     closes = [value for value in closes if value is not None]
     highs = [_to_float(row.get("high")) for row in rows]
@@ -106,7 +111,7 @@ def _technical_context(item: Dict[str, Any], raw_metrics: Dict[str, Any], entry_
             atr14 = today_high - today_low
     atr14 = atr14 or max(entry_price * 0.03, 0.01)
 
-    return {
+    technical = {
         "ma5": _round_price(ma5) if ma5 is not None else None,
         "ma10": _round_price(ma10) if ma10 is not None else None,
         "ma20": _round_price(ma20) if ma20 is not None else None,
@@ -116,6 +121,9 @@ def _technical_context(item: Dict[str, Any], raw_metrics: Dict[str, Any], entry_
         "trade_date": str(rows[-1].get("trade_date")) if rows else trade_date,
         "source": "daily_kline" if rows else "raw_metrics_fallback",
     }
+    if not rows:
+        technical["fallback_reason"] = "history_unavailable" if code and trade_date else "missing_code_or_cutoff"
+    return technical
 
 
 def _valid_below(values: list[Optional[float]], anchor: float) -> list[float]:
@@ -292,6 +300,7 @@ def build_selection_trade_plan(
     *,
     strategy_id: str,
     raw_metrics: Optional[Dict[str, Any]] = None,
+    technical_rows: list[dict[str, Any]] | None = None,
 ) -> Optional[Dict[str, Any]]:
     """Build a lightweight trade plan for a saved selection result.
 
@@ -305,7 +314,7 @@ def build_selection_trade_plan(
         return None
 
     is_sentiment = strategy_id == "a_share_sentiment"
-    technical = _technical_context(item, raw_metrics, entry_price)
+    technical = _technical_context(item, raw_metrics, entry_price, technical_rows)
     levels = _build_technical_levels(
         entry_price,
         strategy_id=strategy_id,

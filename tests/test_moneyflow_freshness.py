@@ -12,6 +12,7 @@ from app.api.routes import stocks, system
 from app.dashboard.repository import DashboardRepository
 from app.portfolio.repository import PortfolioRepository
 from app.stock_selection.repository import SelectionRepository
+from app.stock_selection.source_windows import moneyflow_window_sql
 from scripts import run_market_fund_flow_update, run_realtime_moneyflow_update
 
 
@@ -47,7 +48,6 @@ class MoneyflowFreshnessTests(unittest.TestCase):
         consumers = [
             DashboardRepository.load_emotion_board_inputs,
             PortfolioRepository.load_market_contexts,
-            SelectionRepository.load_candidate_rows,
         ]
         for consumer in consumers:
             with self.subTest(consumer=consumer.__qualname__):
@@ -55,6 +55,17 @@ class MoneyflowFreshnessTests(unittest.TestCase):
                 self.assertIn("stock_realtime_moneyflow_snapshot", source)
                 self.assertIn("MAX(quote_time) FROM stock_realtime_moneyflow_snapshot", source)
                 self.assertIn("INTERVAL 20 MINUTE", source)
+
+    def test_selection_window_uses_decision_instead_of_age_relative_to_table(self):
+        self.assertIn("moneyflow_window_sql", inspect.getsource(SelectionRepository.load_candidate_rows))
+        decision = datetime(2026, 12, 14, 11)
+        for cutoff, clock in ((decision, "%s"), (None, "NOW(6)")):
+            sql, params = moneyflow_window_sql(cutoff)
+            self.assertIn(f"DATE_SUB({clock}, INTERVAL 20 MINUTE)", sql)
+            self.assertIn("realtime_mf.quote_time <= realtime_mf.received_at", sql)
+            self.assertIn("realtime_mf.batch_id =", sql)
+            self.assertNotIn("MAX(quote_time)", sql)
+            self.assertEqual(params, [cutoff] * sql.count("%s"))
 
     def test_dashboard_and_system_filter_stale_sector_snapshots(self):
         overview_source = inspect.getsource(DashboardRepository.load_market_overview_inputs)

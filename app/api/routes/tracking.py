@@ -23,7 +23,7 @@ _DEEP_REVIEW_SERVICE = DeepReviewJobService()
 
 
 _TRACKING_SUMMARY_CACHE_TTL_SECONDS = 60.0
-_TRACKING_SUMMARY_CACHE_PREFIX = "tracking:summary:v3"
+_TRACKING_SUMMARY_CACHE_PREFIX = "tracking:summary:v4"
 _TRACKING_SUMMARY_CACHE_GENERATION_KEY = f"{_TRACKING_SUMMARY_CACHE_PREFIX}:generation"
 
 
@@ -57,12 +57,15 @@ def _tracking_summary_cache_key(
 
 
 def _get_cached_tracking_summary(key: str) -> dict[str, Any] | None:
+    from app.display_cache.service import projection_cache_usable
     cached = get_cache_backend().get(key)
-    return cached if isinstance(cached, dict) else None
+    return cached if isinstance(cached, dict) and projection_cache_usable() else None
 
 
 def _cache_tracking_summary(key: str, payload: dict[str, Any]) -> None:
-    get_cache_backend().set(key, payload, ttl_seconds=_TRACKING_SUMMARY_CACHE_TTL_SECONDS)
+    from app.display_cache.service import projection_cache_usable
+    if projection_cache_usable():
+        get_cache_backend().set(key, payload, ttl_seconds=_TRACKING_SUMMARY_CACHE_TTL_SECONDS)
 
 
 def _invalidate_tracking_summary_cache() -> None:
@@ -105,10 +108,18 @@ def _load_env_file() -> None:
 
 
 def _build_tracking_summary(items: list[dict]) -> dict:
+    """Price observations and simulated plan completions are not account fills."""
     pct_values = [item.get("price_change_pct") for item in items if item.get("price_change_pct") is not None]
     avg_return = round(sum(pct_values) / len(pct_values), 2) if pct_values else None
-    benchmark_pct = 0.0
-    excess_return_pct = round(avg_return - benchmark_pct, 2) if avg_return is not None else None
+    completed = [item for item in items if item.get("review_status") == "completed"]
+    completed_returns = []
+    for item in completed:
+        status = item.get("trade_plan_status") or {}
+        # For legacy completed records the frozen return lives on the row.
+        value = status.get("completion_return_pct", item.get("price_change_pct"))
+        if value is not None:
+            completed_returns.append(value)
+    completed_wins = sum(value > 0 for value in completed_returns)
     win_count = len([value for value in pct_values if value > 0])
     flat_count = len([value for value in pct_values if value == 0])
     loss_count = len([value for value in pct_values if value < 0])
@@ -129,9 +140,20 @@ def _build_tracking_summary(items: list[dict]) -> dict:
     return {
         "count": len(items),
         "tracking_count": tracking_count,
+        "pending_count": sum(item.get("review_status") == "pending" for item in items),
+        "observation_return_count": len(pct_values),
+        "observation_up_rate_pct": win_rate,
+        "completed_count": len(completed),
+        "completed_return_count": len(completed_returns),
+        "completed_win_count": completed_wins,
+        "completed_win_rate_pct": round(completed_wins * 100 / len(completed_returns), 2) if completed_returns else None,
+        "completed_return_basis": "simulated_plan_before_costs",
+        "worst_individual_drawdown_pct": max_drawdown,
         "avg_return_pct": avg_return,
-        "benchmark_return_pct": benchmark_pct,
-        "excess_return_pct": excess_return_pct,
+        "benchmark_status": "unavailable",
+        "benchmark_return_pct": None,
+        "excess_return_pct": None,
+        # Legacy observation aliases. Neither field represents portfolio P&L.
         "win_rate_pct": win_rate,
         "win_count": win_count,
         "loss_count": loss_count,
@@ -350,6 +372,10 @@ def _compact_tracking_item(item: dict[str, Any]) -> dict[str, Any]:
             "status": status.get("status"),
             "status_label": status.get("status_label"),
             "completed": status.get("completed"),
+            **{key: status[key] for key in (
+                "completion_trade_date", "completion_reason", "completion_return_pct",
+                "methodology_version", "is_simulated", "uncertain", "return_bounds_pct",
+            ) if key in status},
         }
         if status
         else None,
@@ -381,6 +407,25 @@ def _full_tracking_summary(*, tracker, total, run_id, strategy_id, selection_dat
     return result
 
 
+def _default_tracking_projection(*, read_through: bool = False) -> dict | None:
+    """Split page requests may hit the warm result but never build all rows."""
+    from app.display_cache.service import entry, get
+    if read_through:
+        payload = get("tracking")
+    else:
+        cached = entry("tracking")
+        if not cached:
+            return None
+        payload = cached["payload"]
+    # Reject pre-upgrade projections and results built for another generation.
+    revision = _tracking_summary_cache_key(
+        run_id=None, strategy_id=None, selection_date=None, instrument_type="stock", latest_only=False,
+    )
+    if payload.get("summary_revision") == revision and payload.get("filtered_summary") is not None:
+        return payload
+    return None
+
+
 @router.get('/tracking/summary')
 def get_tracking_summary(
     run_id: Optional[str] = Query(default=None),
@@ -391,6 +436,13 @@ def get_tracking_summary(
 ) -> dict:
     scope = dict(run_id=run_id, strategy_id=strategy_id, selection_date=selection_date,
                  instrument_type=instrument_type, latest_only=latest_only)
+    if (run_id is None and strategy_id is None and selection_date is None
+            and instrument_type == "stock" and not latest_only):
+        payload = _default_tracking_projection()
+        if payload is not None:
+            return {"filtered_summary": payload["filtered_summary"],
+                    "strategy_summaries": payload["strategy_summaries"],
+                    "revision": payload["summary_revision"]}
     total = _count_tracking_items(**scope)
     result = _full_tracking_summary(tracker=SelectionResultTracker(repository=_TRACKING_REPOSITORY),
                                     total=total, **scope)
@@ -465,9 +517,12 @@ def _tracking_payload(
             "has_more": offset + len(items) < total,
         },
     }
-    if not include_summary:
-        payload["summary_revision"] = _tracking_summary_cache_key(run_id=resolved_run_id, strategy_id=strategy_id,
-            selection_date=selection_date, instrument_type=instrument_type, latest_only=latest_only)
+    payload["summary_revision"] = (
+        cached_summary["_revision"] if cached_summary else _tracking_summary_cache_key(
+            run_id=resolved_run_id, strategy_id=strategy_id, selection_date=selection_date,
+            instrument_type=instrument_type, latest_only=latest_only,
+        )
+    )
     if include_runs:
         payload["available_runs"] = _list_tracking_runs(instrument_type=instrument_type, strategy_id=strategy_id)
     return payload
@@ -602,9 +657,10 @@ def get_tracking_by_run(
 ) -> dict:
     if (run_id is None and strategy_id is None and selection_date is None
             and limit == 10 and offset == 0 and instrument_type == 'stock'
-            and compact and not include_runs and include_summary):
-        from app.display_cache.service import get
-        return get('tracking')
+            and compact and not include_runs):
+        payload = _default_tracking_projection(read_through=include_summary)
+        if payload is not None:
+            return payload if include_summary else {**payload, "filtered_summary": None, "strategy_summaries": []}
     return _tracking_payload(
         run_id=run_id,
         strategy_id=strategy_id,

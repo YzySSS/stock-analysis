@@ -5,6 +5,7 @@ from datetime import date, datetime, time
 from typing import Any, Dict, List, Optional
 
 from app.error_learning.models import SelectionTrackingRecord
+from app.shared.market_clock import SHANGHAI_TZ, to_shanghai_wall_clock
 from app.shared.sentiment_scoring import enrich_opinion_news_item
 from app.stock_selection.trade_plan import build_selection_trade_plan
 from app.tracking.repository import TRACKING_STATS_MAX_AGE_DAYS, TrackingRepository
@@ -179,14 +180,14 @@ class SelectionResultTracker:
         if value is None:
             return None
         if isinstance(value, datetime):
-            return value
+            return to_shanghai_wall_clock(value)
         if isinstance(value, date):
             return datetime.combine(value, time.min)
         raw = str(value).strip()
         if not raw:
             return None
         try:
-            return datetime.fromisoformat(raw.replace("Z", "+00:00")).replace(tzinfo=None)
+            return to_shanghai_wall_clock(datetime.fromisoformat(raw.replace("Z", "+00:00")))
         except ValueError:
             return None
 
@@ -249,71 +250,122 @@ class SelectionResultTracker:
         period_min_low: float | None,
         current_price: float | None,
         exit_tradable: bool = True,
+        selection_date: date | None = None,
+        daily_exit_path: Any = None,
+        previous_status: Any = None,
+        observed_through: datetime | None = None,
     ) -> Optional[Dict[str, Any]]:
+        """Read-only rule replay. It never records an order or infers intraday order from extrema."""
+        if isinstance(previous_status, dict) and previous_status.get("completed") is True:
+            return {**previous_status, "immutable_reused": True}
         if not isinstance(trade_plan, dict) or not trade_plan:
             return None
-        plan_entry_price = self._to_float(trade_plan.get("entry_price")) or entry_price
-        if plan_entry_price is None:
+        basis = self._to_float(trade_plan.get("entry_price")) or entry_price
+        if basis is None or basis <= 0:
             return None
-
         stop_loss = trade_plan.get("stop_loss") or {}
-        stop_price = self._to_float(stop_loss.get("price")) if isinstance(stop_loss, dict) else None
-        take_profit_levels = self._extract_take_profit_levels(trade_plan)
-        first_take_profit = take_profit_levels[0] if take_profit_levels else None
-        highest_take_profit = take_profit_levels[-1] if take_profit_levels else None
-        high_watermark = self._combine_period_extreme(period_max_high, current_price, prefer_max=True)
-        low_watermark = self._combine_period_extreme(period_min_low, current_price, prefer_max=False)
-
-        hit_stop = stop_price is not None and low_watermark is not None and low_watermark <= stop_price
-        hit_take_profit = first_take_profit is not None and high_watermark is not None and high_watermark >= first_take_profit["price"]
-        hit_second_take_profit = highest_take_profit is not None and high_watermark is not None and high_watermark >= highest_take_profit["price"]
-
+        stop = self._to_float(stop_loss.get("price")) if isinstance(stop_loss, dict) else None
+        levels = self._extract_take_profit_levels(trade_plan)
+        target = levels[0]["price"] if levels else None
         status = {
             "status": "tracking",
             "status_label": "计划跟踪中" if exit_tradable else "待下一交易日触发",
-            "entry_status": "entered",
-            "entry_price": round(plan_entry_price, 3),
-            "exit_tradable": exit_tradable,
-            "exit_rule": "入选当天不触发止盈止损，最早从下一个交易日开始。",
+            "entry_status": "assumed_selection_price",
+            "entry_price": round(basis, 3),
+            "methodology_version": "tracking_first_daily_trigger_v2",
+            "is_simulated": True,
+            "exit_tradable": False,
+            "exit_rule": "次日起按首个可观察止盈一或止损复演，非实际成交。",
             "completed": False,
+            "uncertain": False,
             "completion_price": None,
+            "completion_trade_date": None,
             "completion_return_pct": None,
             "completion_reason": None,
-            "high_watermark": round(high_watermark, 3) if high_watermark is not None else None,
-            "low_watermark": round(low_watermark, 3) if low_watermark is not None else None,
+            "high_watermark": None,
+            "low_watermark": None,
         }
         if not exit_tradable:
             return status
 
-        completion_price = None
-        completion_reason = None
-        if hit_stop and hit_take_profit:
-            completion_price = stop_price
-            completion_reason = "same_period_stop_and_take_profit"
-            status["status"] = "completed_ambiguous"
-            status["status_label"] = "同周期双触发，按止损冻结"
-        elif hit_stop:
-            completion_price = stop_price
-            completion_reason = "stop_loss"
-            status["status"] = "completed_stop_loss"
-            status["status_label"] = "已触发止损"
-        elif hit_second_take_profit:
-            completion_price = highest_take_profit["price"]
-            completion_reason = "take_profit_2"
-            status["status"] = "completed_take_profit_2"
-            status["status_label"] = "已触发第二止盈"
-        elif hit_take_profit:
-            completion_price = first_take_profit["price"]
-            completion_reason = "take_profit_1"
-            status["status"] = "completed_take_profit_1"
-            status["status_label"] = "已触发第一止盈"
+        def pct(price: float) -> float:
+            return round((price / basis - 1) * 100, 2)
 
-        if completion_price is not None:
-            status["completed"] = True
-            status["completion_price"] = round(completion_price, 3)
-            status["completion_reason"] = completion_reason
-            status["completion_return_pct"] = round((completion_price - plan_entry_price) / plan_entry_price * 100, 2)
+        def unresolved(reason: str, label: str) -> dict[str, Any]:
+            return {**status, "uncertain": True, "status": reason,
+                    "status_label": label, "exit_tradable": False}
 
+        if stop is None or target is None or not 0 < stop < basis < target:
+            return unresolved("invalid_plan", "计划价位不足，无法复演")
+        if isinstance(daily_exit_path, (str, bytes)):
+            try:
+                daily_exit_path = json.loads(daily_exit_path)
+            except (ValueError, TypeError):
+                daily_exit_path = None
+        if selection_date is None or not isinstance(daily_exit_path, list):
+            # The old aggregate is still accepted as a diagnostic, never as
+            # evidence of an exit or the order of two hits.
+            status["high_watermark"] = self._combine_period_extreme(period_max_high, current_price, True)
+            status["low_watermark"] = self._combine_period_extreme(period_min_low, current_price, False)
+            return unresolved("missing_daily_path", "无逐日路径，无法确认首次触发")
+
+        cutoff = to_shanghai_wall_clock(observed_through or datetime.now(SHANGHAI_TZ))
+        path = sorted(
+            ((day, bar) for bar in daily_exit_path
+             if isinstance(bar, dict)
+             and (day := self._to_date(bar.get("trade_date"))) is not None
+             and selection_date < day and datetime.combine(day, time(15)) <= cutoff),
+            key=lambda item: item[0],
+        )
+        pending_stop = False
+        for day, bar in path:
+            volume = self._to_float(bar.get("volume"))
+            if bar.get("is_suspended") or volume == 0:
+                continue
+            high = self._to_float(bar.get("high"))
+            low = self._to_float(bar.get("low"))
+            opening = self._to_float(bar.get("open"))
+            if (volume is None or volume < 0 or opening is None or low is None
+                    or high is None or not 0 < low <= opening <= high):
+                return unresolved("incomplete_daily_path", "日线或成交量缺失，无法确认触发")
+            status["high_watermark"] = self._combine_period_extreme(status["high_watermark"], high, True)
+            status["low_watermark"] = self._combine_period_extreme(status["low_watermark"], low, False)
+            # No order book: a flat bar at/below the stop may have no bid.
+            if bar.get("sell_blocked") or (high == low and low <= stop):
+                pending_stop = pending_stop or low <= stop
+                status["exit_tradable"] = False
+                continue
+            status["exit_tradable"] = True
+            if pending_stop or opening <= stop:
+                reason, price = "stop_loss", opening
+            elif opening >= target:
+                reason, price = "take_profit_1", opening
+            elif low <= stop and high >= target:
+                # Do not classify the conservative endpoint as a known loss.
+                status["return_bounds_pct"] = [pct(stop), pct(target)]
+                status["trigger_trade_date"] = day.isoformat()
+                return unresolved("ambiguous_first_touch", "同日双触发，顺序待核实")
+            elif low <= stop:
+                reason, price = "stop_loss", stop
+            elif high >= target:
+                reason, price = "take_profit_1", target
+            else:
+                continue
+            return {
+                **status,
+                "status": "completed_" + reason,
+                "status_label": "模拟触发止损" if reason == "stop_loss" else "模拟触发第一止盈",
+                "completed": True,
+                "completion_price": round(price, 3),
+                "completion_trade_date": day.isoformat(),
+                "completion_reason": reason,
+                "completion_return_pct": pct(price),
+                "delayed_after_block": pending_stop,
+            }
+        if pending_stop:
+            return unresolved("blocked_stop", "已触发止损，等待可卖报价")
+        if not status["exit_tradable"]:
+            return unresolved("no_executable_session", "待完整且可卖的日线")
         return status
 
     def _build_record_from_selection_result(self, row: Dict[str, Any]) -> SelectionTrackingRecord:
@@ -392,6 +444,7 @@ class SelectionResultTracker:
         if period_base_price and period_min_low:
             max_drawdown_pct = min(round((period_min_low - period_base_price) / period_base_price * 100, 2), 0.0)
         trade_plan = metadata.get("trade_plan") if isinstance(metadata.get("trade_plan"), dict) else None
+        frozen_plan = trade_plan and trade_plan.get("version") != "selection_trade_plan_v1"
         is_sentiment_v06 = row.get("strategy_id") == "a_share_sentiment_v06"
         if not is_sentiment_v06 and (
             trade_plan is None
@@ -416,19 +469,13 @@ class SelectionResultTracker:
             period_min_low=period_min_low,
             current_price=current_price_for_return,
             exit_tradable=bool(tracking_days is not None and tracking_days >= 1),
+            selection_date=selection_dt,
+            daily_exit_path=row.get("daily_exit_path") if frozen_plan else None,
+            previous_status=row.get("trade_plan_status") or metadata.get("trade_plan_status"),
         )
+        # Keep the live price and the observation return independent of the
+        # first simulated completion. Neither is an account fill.
         if trade_plan_status and trade_plan_status.get("completed"):
-            frozen_price = self._to_float(trade_plan_status.get("completion_price"))
-            frozen_return = self._to_float(trade_plan_status.get("completion_return_pct"))
-            if frozen_price is not None:
-                current_price = frozen_price
-                current_price_for_return = frozen_price
-            if frozen_return is not None:
-                price_change_pct = frozen_return
-                if trade_plan_status.get("completion_reason") == "stop_loss":
-                    max_drawdown_pct = min(max_drawdown_pct if max_drawdown_pct is not None else frozen_return, frozen_return)
-                elif str(trade_plan_status.get("completion_reason") or "").startswith("take_profit"):
-                    max_gain_pct = max(max_gain_pct if max_gain_pct is not None else frozen_return, frozen_return)
             review_status = "completed"
         summary = explain.get("summary", {}) or {}
         factor_scores = {
