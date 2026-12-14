@@ -2,14 +2,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import re
 import sys
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
-from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -19,6 +16,7 @@ from app.shared.db import mysql_conn
 from app.shared.mysql_lock import acquire_mysql_advisory_lock, release_mysql_advisory_lock
 from app.display_cache.events import TaskRunLogger
 from app.data_ingestion.providers.adapters.local import FLOW as SOURCE
+from app.data_ingestion.providers.adapters.ths import check_flow_batch
 from app.data_ingestion.providers.executor import failure_reason
 from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
 
@@ -53,57 +51,6 @@ def is_trading_time(now: datetime) -> bool:
     return (dtime(9, 25) <= t <= dtime(11, 30)) or (dtime(13, 0) <= t <= dtime(15, 8))
 
 
-def minute_floor(dt: datetime) -> datetime:
-    return dt.replace(second=0, microsecond=0)
-
-
-def clean_text(value: Any, limit: int = 64) -> str | None:
-    text = str(value or "").strip()
-    return text[:limit] if text else None
-
-
-def normalize_code(raw: Any) -> str | None:
-    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
-    if len(digits) < 6:
-        return None
-    code = digits[-6:]
-    if code.startswith(("60", "68", "90")):
-        return f"sh.{code}"
-    if code.startswith(("00", "30", "20")):
-        return f"sz.{code}"
-    if code.startswith(("43", "83", "87", "88", "92")):
-        return f"bj.{code}"
-    return code
-
-
-def parse_number(value: Any) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-        return None if math.isnan(number) or math.isinf(number) else number
-    text = str(value).strip().replace(",", "")
-    if not text or text in {"-", "--", "None", "nan"}:
-        return None
-    multiplier = 1.0
-    if text.endswith("%"):
-        text = text[:-1]
-    if "万" in text:
-        multiplier = 10_000.0
-        text = text.replace("万元", "").replace("万", "")
-    elif "亿" in text:
-        multiplier = 100_000_000.0
-        text = text.replace("亿元", "").replace("亿", "")
-    match = re.search(r"[-+]?\d+(?:\.\d+)?", text)
-    if not match:
-        return None
-    try:
-        number = float(match.group(0)) * multiplier
-    except ValueError:
-        return None
-    return None if math.isnan(number) or math.isinf(number) else number
-
-
 def _fetch_frame():
     import akshare as ak
 
@@ -123,43 +70,16 @@ def fetch_rows(now: datetime) -> list[RealtimeMoneyflowRow]:
 
 
 def convert_rows(df, now: datetime, received_at: datetime) -> list[RealtimeMoneyflowRow]:
-    quote_time = now.strftime("%Y-%m-%d %H:%M:%S")
-    quote_minute = minute_floor(now).strftime("%Y-%m-%d %H:%M:%S")
-    trade_date = now.date().isoformat()
-    rows: list[RealtimeMoneyflowRow] = []
-    for _, item in df.iterrows():
-        code = normalize_code(item.get("股票代码"))
-        source_code = str(item.get("股票代码") or "").strip()
-        if not code or not source_code:
-            continue
-        rows.append(
-            RealtimeMoneyflowRow(
-                code=code,
-                source_code=source_code[:16],
-                name=clean_text(item.get("股票简称")),
-                trade_date=trade_date,
-                quote_time=quote_time,
-                quote_minute=quote_minute,
-                latest_price=parse_number(item.get("最新价")),
-                pct_chg=parse_number(item.get("涨跌幅")),
-                turnover_rate=parse_number(item.get("换手率")),
-                inflow_amount=parse_number(item.get("流入资金")),
-                outflow_amount=parse_number(item.get("流出资金")),
-                net_amount=parse_number(item.get("净额")),
-                amount=parse_number(item.get("成交额")),
-                # THS 即时 provides no verified provider timestamp. quote_time
-                # remains the historical request clock for display consumers.
-                received_at=received_at,
-            )
-        )
+    rows, _ = route_frame(
+        provider=SOURCE, batch_id="unpersisted", frame=df, mode="legacy",
+        requested_at=now, received_at=received_at, storage_type=RealtimeMoneyflowRow, legacy_rows=None,
+    )
     return rows
 
 
 def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id: str) -> dict:
-    if not rows:
-        raise ValueError("empty moneyflow batch; previous snapshot retained")
-
-    current_trade_date = max(row.trade_date for row in rows)
+    check_flow_batch(rows, batch_id)
+    current_trade_date = rows[0].trade_date
 
     values = [
         (
@@ -269,6 +189,7 @@ def main() -> None:
     run_id = f"stock_realtime_moneyflow_{now.strftime('%Y%m%d_%H%M%S_%f')}"
     logger = TaskRunLogger()
     started = time.time()
+    audit = None
     try:
         logger.start(TASK_NAME, run_id, {"retention_days": args.retention_days})
         mode = routing("moneyflow")
@@ -277,7 +198,7 @@ def main() -> None:
         rows, audit = route_frame(
             provider=SOURCE, batch_id=run_id, frame=df, mode=mode,
             requested_at=requested_at, received_at=received_at, storage_type=RealtimeMoneyflowRow,
-            legacy_rows=convert_rows(df, requested_at, received_at) if mode != "standard" else None,
+            legacy_rows=None,
         )
         db_result = save_rows(rows, retention_days=args.retention_days, batch_id=run_id)
         elapsed = round(time.time() - started, 2)
@@ -299,6 +220,8 @@ def main() -> None:
         payload = {"run_id": run_id, "status": "failed", "error_type": type(exc).__name__, "error": str(exc)[:500]}
         if isinstance(exc, RejectedBatch):
             payload["source_audit"] = exc.audit
+        elif audit is not None:
+            payload["source_audit"] = audit
         logger.finish(TASK_NAME, run_id, "failed", str(exc)[:500], payload)
         print(json.dumps(payload, ensure_ascii=False))
         raise

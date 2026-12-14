@@ -333,11 +333,26 @@ class SentimentReplayRepository:
         if strategy_id not in STRATEGIES or not 1 <= limit <= 50:
             raise ValueError('invalid strategy or snapshot list limit')
         from app.stock_selection.sentiment_snapshot import DECISION_SQL, PUBLICATION_SQL, VISIBLE_SQL, LATEST_ORDER_SQL
+        scope = '''FROM sentiment_candidate_snapshot_manifest
+                   WHERE strategy_id=%s AND status='ready' AND quality_status='passed'
+                     AND published_at IS NOT NULL'''
+        # Walk the strategy/time index backwards to the Kth proven visible row.
+        # DATETIME(0) rounding is monotone, but ties can hide any exact order.
+        # Keep the entire boundary bucket and all newer rows, including this
+        # second. If fewer than K clocks qualify, MIN admits the full history.
         with self.connect() as conn:
             with conn.cursor() as c:
                 c.execute(f'''SELECT snapshot_id,strategy_id,strategy_version,{DECISION_SQL} AS decision_as_of,
-                    {PUBLICATION_SQL} AS published_at,candidate_count,coverage_ratio FROM sentiment_candidate_snapshot_manifest
-                    WHERE strategy_id=%s AND status='ready' AND quality_status='passed'
-                      AND published_at IS NOT NULL
-                    AND {VISIBLE_SQL} ORDER BY {LATEST_ORDER_SQL} LIMIT %s''', (strategy_id,limit))
+                    {PUBLICATION_SQL} AS published_at,candidate_count,coverage_ratio
+                    {scope}
+                      AND decision_as_of >= COALESCE(
+                          (SELECT decision_as_of {scope}
+                             AND published_at < NOW() AND {VISIBLE_SQL}
+                             AND CAST({DECISION_SQL} AS DATETIME) = decision_as_of
+                           ORDER BY decision_as_of DESC LIMIT 1 OFFSET %s),
+                          (SELECT MIN(decision_as_of) FROM sentiment_candidate_snapshot_manifest
+                           WHERE strategy_id=%s))
+                      AND {VISIBLE_SQL}
+                    ORDER BY {LATEST_ORDER_SQL} LIMIT %s''',
+                    (strategy_id, strategy_id, limit - 1, strategy_id, limit))
                 return c.fetchall() or []

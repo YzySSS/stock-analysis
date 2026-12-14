@@ -54,11 +54,12 @@ class IngestionClockTests(unittest.TestCase):
             mark.assert_not_called()
             self.assertEqual(logger.return_value.finish.call_args.args[2], "failed")
 
+    @patch("app.data_ingestion.providers.realtime.read_flow_stocks", lambda: {"sh.600000": ("sh", "浦发银行")})
     def test_moneyflow_receipt_is_advanced_on_upsert_without_overwriting_creation(self):
         cursor = FakeCursor()
         source = SimpleNamespace(
             empty=False,
-            iterrows=lambda: [(0, {"股票代码": "600000", "净额": 0, "成交额": 10})],
+            to_dict=lambda _: [{"股票代码": "600000", "净额": 0, "成交额": 10}],
         )
         ak = SimpleNamespace(stock_fund_flow_individual=lambda **_: source)
         with patch.dict(sys.modules, {"akshare": ak}), patch.object(flow, "datetime") as clock, \

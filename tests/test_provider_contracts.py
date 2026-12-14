@@ -222,6 +222,7 @@ class SourceContractTests(unittest.TestCase):
             route_frame(**args, mode="standard", legacy_rows=None)
 
     @patch("app.data_ingestion.providers.realtime.read_scope", return_value=(frozenset({"600000"}), (OPEN,)))
+    @patch("app.data_ingestion.providers.realtime.read_flow_stocks", lambda: {"sh.600000": ("sh", "浦发银行")})
     def test_moneyflow_no_source_time_remains_diagnostic(self, scope):
         flow = {"股票代码": "600000", "净额": "-1.2万元", "成交额": "1亿元", "涨跌幅": "0%"}
         frame = Mock()

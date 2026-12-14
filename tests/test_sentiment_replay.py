@@ -31,6 +31,58 @@ def fixture():
     return bundle,calendar,bars
 
 
+class ReplayCatalogTest(unittest.TestCase):
+    def test_rejects_invalid_scope_before_connecting(self):
+        from app.backtest.sentiment_replay import SentimentReplayRepository
+
+        repo = SentimentReplayRepository(lambda: self.fail('unexpected connection'))
+        for strategy, limit in [('other', 1), ('a_share_sentiment', 0), ('a_share_sentiment', 51)]:
+            with self.assertRaises(ValueError):
+                repo.list_snapshots(strategy_id=strategy, limit=limit)
+
+    def test_catalog_keeps_all_boundary_ties_and_falls_back_on_short_history(self):
+        import sqlite3
+        from tests.test_backtest_repository import FakeCursor, connection_factory
+        from app.backtest.sentiment_replay import SentimentReplayRepository
+        from app.stock_selection.sentiment_snapshot import DECISION_SQL, PUBLICATION_SQL
+
+        # Run the real relational query with decoded clocks in integer microseconds.
+        # The current second has one visible row and one publication 1us too late.
+        fixture_sql = """
+            WITH clocks(id, strategy_id, status, quality_status, d, p) AS (VALUES
+                (1,'a_share_sentiment','ready','passed',1000000,1000000),
+                (2,'a_share_sentiment','ready','passed',2000001,2100000),
+                (3,'a_share_sentiment','ready','passed',2000001,2100000),
+                (4,'a_share_sentiment','ready','passed',2000001,2099999),
+                (5,'a_share_sentiment','ready','passed',1999999,2200000),
+                (6,'a_share_sentiment','ready','passed',3000001,3000000),
+                (7,'a_share_sentiment','ready','passed',4000000,4100000),
+                (8,'a_share_sentiment','ready','passed',4000001,4100001),
+                (9,'a_share_sentiment','failed','passed',3000000,3000000),
+                (10,'a_share_sentiment','ready','failed',3000000,3000000),
+                (11,'a_share_sentiment_v06','ready','passed',3000000,3000000)),
+            sentiment_candidate_snapshot_manifest AS (
+                SELECT *, id AS snapshot_id, 'v' AS strategy_version, 1 AS candidate_count,
+                    1 AS coverage_ratio, bucket(d) AS decision_as_of, bucket(p) AS published_at
+                FROM clocks)
+        """
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.create_function('bucket', 1, lambda us: (us + 500000) // 1000000 * 1000000)
+        cursor = FakeCursor()
+        repo = SentimentReplayRepository(connection_factory(cursor))
+        for limit in (1, 2, 3, 4, 5, 6, 50):
+            repo.list_snapshots(strategy_id='a_share_sentiment', limit=limit)
+            sql, args = cursor.executed[-1]
+            self.assertIn('ORDER BY decision_as_of DESC LIMIT 1 OFFSET %s', sql)
+            sql = sql.replace(DECISION_SQL, 'd').replace(PUBLICATION_SQL, 'p')
+            sql = sql.replace('CAST(d AS DATETIME)', 'bucket(d)').replace('%s', '?')
+            sql = sql.replace('NOW(6)', '4100000').replace('NOW()', '4000000')
+            rows = db.execute(fixture_sql + sql, args).fetchall()
+            self.assertEqual([r[0] for r in rows], [7, 3, 2, 4, 5, 1][:limit])
+            self.assertEqual(rows[0][3:5], (4000000, 4100000))
+
+
 class ReplayTest(unittest.TestCase):
     def setUp(self):
         self.bundle,self.calendar,self.bars=fixture()
