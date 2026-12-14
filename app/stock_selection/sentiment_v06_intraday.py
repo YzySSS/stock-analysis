@@ -244,9 +244,9 @@ def summarize_intraday_path(
         "sample_count": sample_count,
         "minimum_samples": minimum_samples,
         "window_minutes": round(window_minutes, 4),
-        "first_quote_time": first["_quote_time"].strftime("%Y-%m-%d %H:%M:%S") if first else None,
-        "last_quote_time": last["_quote_time"].strftime("%Y-%m-%d %H:%M:%S") if last else None,
-        "last_received_at": last["_received_at"].strftime("%Y-%m-%d %H:%M:%S") if last else None,
+        "first_quote_time": first["_quote_time"].isoformat(sep=" ") if first else None,
+        "last_quote_time": last["_quote_time"].isoformat(sep=" ") if last else None,
+        "last_received_at": last["_received_at"].isoformat(sep=" ") if last else None,
         "quote_age_seconds": round(quote_age_seconds, 4) if quote_age_seconds is not None else None,
         "receive_age_seconds": round(receive_age_seconds, 4)
         if receive_age_seconds is not None
@@ -263,12 +263,10 @@ def summarize_intraday_path(
         "window_vwap_unit": volume_unit,
         "vwap_deviation_pct": round(vwap_deviation, 4) if vwap_deviation is not None else None,
         "amount_delta": round(amount_delta, 4) if amount_delta is not None else None,
-        "event_available_at": event_time.strftime("%Y-%m-%d %H:%M:%S")
+        "event_available_at": event_time.isoformat(sep=" ")
         if event_time
         else None,
-        "pre_event_quote_time": pre_event_rows[-1]["_quote_time"].strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
+        "pre_event_quote_time": pre_event_rows[-1]["_quote_time"].isoformat(sep=" ")
         if pre_event_rows
         else None,
         "pre_event_price": round(pre_event_price, 6)

@@ -20,6 +20,8 @@ automatic_observation_defaults:
     revisions:
       - start_on: "2026-12-14"
         epoch: opening_window_v2_20261214
+      - start_on: "2026-12-15"
+        epoch: opening_window_v2_20261215
 
 strategies:
   - id: a_share_sentiment

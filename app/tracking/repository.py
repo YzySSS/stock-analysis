@@ -138,6 +138,9 @@ class TrackingRepository:
             include_in_stats_only=include_in_stats_only,
         )
         params.extend([max(1, int(limit)), max(0, int(offset))])
+        # A correlated trade_date comparison alone opens every minute partition.
+        # A run can span dates, so only its minimum is a safe constant lower bound.
+        bound_run = bool(run_id and self.use_daily_model)
         sql = f"""
         WITH target_selection AS (
             SELECT sr.id
@@ -179,6 +182,7 @@ class TrackingRepository:
             INNER JOIN stock_realtime_intraday_tracked ri
               ON ri.code = sr_inner.code
              AND ri.trade_date > sr_inner.trade_date
+             {"AND ri.trade_date > %s" if bound_run else ""}
              AND ri.quote_minute >= TIMESTAMP(DATE_ADD(sr_inner.trade_date, INTERVAL 1 DAY))
              AND ri.latest_price IS NOT NULL
              AND ri.latest_price > 0
@@ -261,6 +265,16 @@ class TrackingRepository:
                 from app.tracking.minute_daily import ready_dates
                 if self.use_daily_model:
                     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                if bound_run:
+                    # Same read view as target_selection, not earlier route metadata.
+                    cursor.execute(
+                        "SELECT MIN(trade_date) AS first_day FROM selection_result WHERE run_id = %s",
+                        (run_id,),
+                    )
+                    first_day = cursor.fetchone()["first_day"]
+                    if first_day is None:  # selection_result.trade_date is NOT NULL
+                        return []
+                    params.append(first_day)
                 dates = ready_dates(cursor) if self.use_daily_model else []
                 if dates:
                     from pymysql import MySQLError

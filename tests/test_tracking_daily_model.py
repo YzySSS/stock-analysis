@@ -41,6 +41,70 @@ class DailyModelTests(unittest.TestCase):
         self.assertEqual(params[-1], date(2026, 11, 13))
         self.assertIn('ri.quote_minute >= TIMESTAMP(DATE_ADD(sr_inner.trade_date, INTERVAL 1 DAY))', sql)
 
+    def test_run_bound_uses_same_snapshot_and_survives_daily_table_fallback(self):
+        first_day = date(2026, 11, 10)
+        ready = date(2026, 11, 13)
+
+        class MissingDaily(Cursor):
+            def fetchone(self):
+                return {"first_day": first_day}
+
+            def execute(self, sql, params=None):
+                super().execute(sql, params)
+                if "JOIN tracking_minute_daily d" in sql:
+                    raise OperationalError(1146, "daily table missing")
+
+        cur = MissingDaily(dates=[ready])
+
+        @contextmanager
+        def connect(**kwargs):
+            class Conn:
+                def cursor(self): return cur
+            yield Conn()
+
+        TrackingRepository(connection_factory=connect).list_selection_result_rows(
+            limit=3, offset=2, instrument_type="stock", run_id="mixed-date-run",
+        )
+        isolation, bound, manifest, optimized, fallback = cur.sql
+        self.assertEqual(isolation[0], "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        self.assertIn("MIN(trade_date) AS first_day FROM selection_result WHERE run_id = %s", bound[0])
+        self.assertEqual(bound[1], ("mixed-date-run",))
+        self.assertIn("FROM tracking_minute_daily_manifest", manifest[0])
+        self.assertIn("m.source_revision=d.source_revision", optimized[0])
+        self.assertIn("ri.trade_date NOT IN (%s)", optimized[0])
+        self.assertNotIn("NOT IN", fallback[0])
+        for (sql, params), extra in [(optimized, [ready]), (fallback, [])]:
+            self.assertIn("ri.trade_date > sr_inner.trade_date AND ri.trade_date > %s", sql)
+            self.assertIn("ri.quote_minute >= TIMESTAMP(DATE_ADD(sr_inner.trade_date, INTERVAL 1 DAY))", sql)
+            self.assertIn("ri.latest_price > 0", sql)
+            self.assertEqual(params, ["stock", "mixed-date-run", 3, 2, first_day, *extra])
+            self.assertEqual(sql.count("%s"), len(params))
+
+    def test_empty_run_skips_prices_and_disabled_model_keeps_one_raw_query(self):
+        cur = Cursor()
+        cur.fetchone = lambda: {"first_day": None}
+
+        @contextmanager
+        def connect(**kwargs):
+            class Conn:
+                def cursor(self): return cur
+            yield Conn()
+
+        for daily, expected in [(True, 2), (False, 1)]:
+            cur.sql.clear()
+            rows = TrackingRepository(connection_factory=connect, use_daily_model=daily).list_selection_result_rows(
+                limit=3, instrument_type="stock", run_id="absent",
+            )
+            self.assertEqual(rows, [])
+            self.assertEqual(len(cur.sql), expected)
+            sql, params = cur.sql[-1]
+            if daily:
+                self.assertIn("MIN(trade_date)", sql)
+            else:
+                self.assertIn("stock_realtime_intraday_tracked ri", sql)
+                self.assertNotIn("ri.trade_date > %s", sql)
+                self.assertEqual(params, ["stock", "absent", 3, 0])
+
     def test_missing_migration_falls_back_without_dropping_source(self):
         cur = Cursor(missing=True)
         self.assertEqual(minute_daily.ready_dates(cur), [])

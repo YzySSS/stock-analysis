@@ -12,6 +12,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.jobs.durable_tasks import RESEARCH_REVIEW_JOB, DurableTaskRepository, build_task_spec
+from app.research.review_clock import review_view
 from app.research.artifact import PROTOCOL_VERSION, build_research_artifact, input_hash
 from app.shared.db import mysql_read_conn
 from app.shared.market_clock import SHANGHAI_TZ
@@ -67,11 +68,11 @@ def _signal(request: ReviewRequest, owner: str, repository: SelectionRepository)
     if len(matches) != 1:
         raise ValueError("原始选股结果中没有唯一匹配的股票")
     signal = matches[0]
-    freshness = result.get("data_freshness") or source.get("data_freshness") or {}
+    decision, signal = review_view(source, result, signal)
     task = ReviewTask(
         run_id=request.run_id, code=request.code, principal=owner, snapshot_id=snapshot_id,
         strategy_id=strategy_id, strategy_version=version,
-        decision_as_of=freshness.get("decision_as_of") or signal.get("decision_as_of"),
+        decision_as_of=decision,
         input_hash=input_hash(signal), protocol_version=PROTOCOL_VERSION,
     )
     return task, signal
@@ -99,7 +100,10 @@ def execute_review(payload: dict) -> dict:
         raise ValueError("queued signal, protocol or input fingerprint has changed")
     context = task.model_dump(exclude={"principal"})
     context["generated_at"] = datetime.now(SHANGHAI_TZ).isoformat()
-    return build_research_artifact(signal, context)
+    artifact = build_research_artifact(signal, context)
+    if "clock_proof" in signal:
+        artifact["clock_proof"] = signal["clock_proof"]
+    return artifact
 
 
 def read_review(task_id: str, username: str) -> dict | None:

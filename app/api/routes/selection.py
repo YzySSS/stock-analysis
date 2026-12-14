@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.api.routes.tracking import _invalidate_tracking_summary_cache
+from app.api.strategy_display import get_display_dataset_snapshot
 from app.jobs.durable_tasks import DurableTaskService
 from app.shared.cache import get_cache_backend
 from app.shared.instrument_policy import (
@@ -421,10 +422,11 @@ def get_selection_results(
     if not resolved_strategy_id and items:
         resolved_strategy_id = items[0].get("strategy_id")
 
-    service = StrategyService()
     strategy = None
     if resolved_strategy_id:
-        if service.is_registered_strategy(resolved_strategy_id):
+        if StrategyService().is_registered_strategy(resolved_strategy_id):
+            # Only the strategy description is display data, never the run or its members.
+            service = StrategyService(dataset_snapshot=get_display_dataset_snapshot())
             strategy = service.get_strategy_detail(strategy_id=resolved_strategy_id)
         else:
             strategy = _historical_strategy_summary(resolved_strategy_id, items)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Iterable
@@ -300,7 +301,7 @@ def save_sector_summaries_normalized(
     return totals
 
 
-def hydrate_sector_opinion_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def hydrate_sector_opinion_rows(rows: list[dict[str, Any]], *, connection=None) -> list[dict[str, Any]]:
     if not rows:
         return rows
     normalized_ids = [
@@ -315,7 +316,7 @@ def hydrate_sector_opinion_rows(rows: list[dict[str, Any]]) -> list[dict[str, An
     if not normalized_ids:
         return rows
     placeholders = ",".join(["%s"] * len(normalized_ids))
-    with mysql_conn() as conn:
+    with (nullcontext(connection) if connection is not None else mysql_conn()) as conn:
         with conn.cursor() as cursor:
             cursor.execute(
                 f"""

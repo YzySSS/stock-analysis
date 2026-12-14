@@ -4,7 +4,7 @@ import hashlib
 import json
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Sequence
 
@@ -14,6 +14,38 @@ from app.shared.market_clock import SHANGHAI_TZ, to_shanghai_wall_clock
 
 
 ConnectionFactory = Callable[..., AbstractContextManager]
+
+# DATETIME(0) is a compatibility projection, never the ordering key for v1.
+# Do not coalesce a missing v1 publication back to a seconds-only timestamp.
+DECISION_SQL = ("IF(JSON_EXTRACT(metadata_json,'$.clock_v1') IS NULL, decision_as_of, "
+                "CAST(metadata_json->>'$.clock_v1.decision_as_of' AS DATETIME(6)))")
+PUBLICATION_SQL = ("IF(JSON_EXTRACT(metadata_json,'$.clock_v1') IS NULL, published_at, "
+                   "CAST(metadata_json->>'$.clock_v1.published_at' AS DATETIME(6)))")
+VISIBLE_SQL = (f"decision_as_of <= published_at AND {DECISION_SQL} <= {PUBLICATION_SQL} "
+               f"AND {PUBLICATION_SQL} <= NOW(6)")
+LATEST_ORDER_SQL = f"{DECISION_SQL} DESC, {PUBLICATION_SQL} DESC, id DESC"
+
+def latest_manifest_pool(scope_sql: str = "TRUE") -> str:
+    """Prune old buckets before fetching large JSON blobs; SQL fragments are internal.
+
+    A DATETIME(0) publication strictly before the current whole second is
+    already visible even with half-up rounding. Its decision bucket gives a
+    lower bound, not a visibility test. Keep every tie and every newer bucket,
+    then verify and order by exact clocks. Never apply this to historical reads.
+    """
+    return f"""
+        (SELECT id AS pool_id, decision_as_of AS bucket,
+                MAX(CASE WHEN published_at < NOW() THEN decision_as_of END)
+                    OVER (PARTITION BY strategy_id, strategy_version) AS lower_bucket
+         FROM sentiment_candidate_snapshot_manifest
+         WHERE status='ready' AND quality_status='passed'
+           AND decision_as_of <= published_at AND {scope_sql}
+        ) pool
+        STRAIGHT_JOIN sentiment_candidate_snapshot_manifest manifest
+          ON manifest.id=pool.pool_id
+         AND (pool.lower_bucket IS NULL OR pool.bucket>=pool.lower_bucket)
+    """
+
 
 MIN_COVERAGE_RATIO = 0.98
 DEFAULT_CRITICAL_FIELDS = ("code", "candidate_state", "source_lineage")
@@ -37,6 +69,7 @@ SELECTION_CONTRACT_FIELDS = (
     "entry_gate_results",
     "decision_as_of",
     "valid_until",
+    "selected_price_quote_time",
     "evaluation_method_version",
     "evaluation_spec_hash",
     "research_entry_assessment",
@@ -88,6 +121,7 @@ class SnapshotStageResult:
     status: str
     quality_status: str
     validation: SnapshotValidation
+    published_at: datetime | None = None
 
     @property
     def publishable(self) -> bool:
@@ -165,6 +199,34 @@ def _json_value(value: Any, fallback: Any) -> Any:
         except json.JSONDecodeError:
             return fallback
     return fallback
+
+
+def _check_stored_clock(stored: Any, stamp: datetime, field: str) -> None:
+    # MySQL 8 DATETIME(0), TIME_TRUNCATE_FRACTIONAL disabled.
+    micros = stamp.microsecond
+    rounded = stamp - timedelta(microseconds=micros) + timedelta(seconds=int(micros >= 500000))
+    if _as_datetime(stored, field_name=field) not in (stamp, rounded):
+        raise SnapshotIntegrityError(f"inconsistent stored {field}")
+
+
+def _verify_signal_clocks(candidate: Mapping[str, Any], decision: datetime) -> None:
+    """Reject a v1 result if any published decision copy disagrees."""
+    def verify(value):
+        if isinstance(value, Mapping):
+            for key, field in value.items():
+                if key in ("decision_time", "decision_as_of", "requested_as_of") and field is not None:
+                    if str(field) != str(decision):
+                        raise SnapshotIntegrityError("candidate decision clock mismatch")
+                else:
+                    verify(field)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                verify(child)
+
+    verify(candidate)
+    quote = candidate.get("selected_price_quote_time")
+    if quote and _as_datetime(quote, field_name="selected_price_quote_time") > decision:
+        raise SnapshotIntegrityError("selected price is after decision")
 
 
 def _candidate_explain_payload(candidate: Mapping[str, Any]) -> dict[str, Any]:
@@ -392,6 +454,9 @@ class SentimentCandidateSnapshotRepository:
         quality_reason = None if validation.passed else "; ".join(validation.errors)[:500]
 
         manifest_metadata = dict(metadata or {})
+        manifest_metadata["clock_v1"] = {
+            "decision_as_of": str(decision_time), "generated_at": str(generated_time),
+        }
         manifest_metadata["snapshot_validation"] = validation.as_dict()
         manifest_metadata["critical_fields"] = list(critical_fields)
         manifest_metadata["expected_entity_count"] = int(expected_entity_count)
@@ -544,8 +609,20 @@ class SentimentCandidateSnapshotRepository:
                 if not manifest:
                     raise SnapshotNotPublishableError(f"snapshot not found: {snapshot_id}")
                 if manifest.get("status") == "ready" and manifest.get("quality_status") == "passed":
+                    if self._publication_owner:
+                        cursor.execute(
+                            """
+                            SELECT 1 AS bound FROM selection_run
+                            WHERE run_id=%s AND worker_id=%s AND status='running' AND cancel_requested=0
+                              AND request_json->>'$.input_snapshot_id'=%s FOR UPDATE
+                            """,
+                            (*self._publication_owner, snapshot_id),
+                        )
+                        if not cursor.fetchone():
+                            raise SnapshotNotPublishableError("already published outside this refresh")
                     validation = self._validation_from_manifest(manifest)
-                    return SnapshotStageResult(snapshot_id, "ready", "passed", validation)
+                    published_at = self._decode_manifest(manifest).get("published_at")
+                    return SnapshotStageResult(snapshot_id, "ready", "passed", validation, published_at)
                 if manifest.get("status") != "building" or manifest.get("quality_status") != "pending":
                     raise SnapshotNotPublishableError(
                         f"snapshot {snapshot_id} is {manifest.get('status')}/{manifest.get('quality_status')}"
@@ -560,8 +637,12 @@ class SentimentCandidateSnapshotRepository:
                     """,
                     (snapshot_id,),
                 )
+                manifest = self._decode_manifest(manifest)
                 stored_rows = [self._candidate_for_validation(row) for row in (cursor.fetchall() or [])]
                 metadata = _json_value(manifest.get("metadata_json"), {})
+                if "clock_v1" in metadata:
+                    for row in stored_rows:
+                        _verify_signal_clocks(self._decode_candidate(row), manifest["decision_as_of"])
                 validation = validate_sentiment_snapshot(
                     stored_rows,
                     expected_entity_count=int(metadata.get("expected_entity_count") or 0),
@@ -587,35 +668,36 @@ class SentimentCandidateSnapshotRepository:
                     return SnapshotStageResult(snapshot_id, "rejected", "failed", validation)
 
                 cursor.execute(
-                    """
+                    f"""
                     SELECT snapshot_id
-                    FROM sentiment_candidate_snapshot_manifest
-                    WHERE strategy_id=%s
-                      AND status='ready'
-                      AND quality_status='passed'
-                      AND published_at IS NOT NULL
-                      AND snapshot_id<>%s
-                    ORDER BY decision_as_of DESC, published_at DESC, id DESC
+                    FROM {latest_manifest_pool("strategy_id=%s AND snapshot_id<>%s")}
+                    WHERE {VISIBLE_SQL}
+                    ORDER BY {LATEST_ORDER_SQL}
                     LIMIT 1
                     """,
                     (manifest.get("strategy_id"), snapshot_id),
                 )
                 previous = cursor.fetchone() or {}
                 published_at = _local_now_naive()
-                if published_at < _as_datetime(manifest["decision_as_of"], field_name="decision_as_of"):
-                    raise SnapshotNotPublishableError("publication clock precedes decision")
+                floor = manifest["generated_at"] if "clock_v1" in metadata else manifest["decision_as_of"]
+                if published_at < _as_datetime(floor, field_name="publication_floor"):
+                    raise SnapshotNotPublishableError("publication clock precedes decision or generation")
                 if self._publication_owner:
                     self._bind_refresh(cursor, manifest, metadata, published_at)
                 cursor.execute(
                     """
                     UPDATE sentiment_candidate_snapshot_manifest
                     SET status='ready', quality_status='passed', quality_reason=NULL,
-                        coverage_ratio=%s, published_at=%s, supersedes_snapshot_id=%s
+                        coverage_ratio=%s, published_at=%s,
+                        metadata_json=IF(JSON_CONTAINS_PATH(metadata_json,'one','$.clock_v1'),
+                            JSON_SET(metadata_json, '$.clock_v1.published_at', %s), metadata_json),
+                        supersedes_snapshot_id=%s
                     WHERE snapshot_id=%s AND status='building' AND quality_status='pending'
                     """,
                     (
                         Decimal(str(validation.coverage_ratio)),
                         published_at,
+                        str(published_at),
                         previous.get("snapshot_id"),
                         snapshot_id,
                     ),
@@ -638,7 +720,7 @@ class SentimentCandidateSnapshotRepository:
 
         if cache_payload is not None:
             self._write_latest_pointer(str(cache_payload["strategy_id"]), cache_payload)
-        return SnapshotStageResult(snapshot_id, "ready", "passed", validation)
+        return SnapshotStageResult(snapshot_id, "ready", "passed", validation, published_at)
 
     def _bind_refresh(self, cursor, manifest, metadata, published_at: datetime) -> None:
         """Pin the result under the same row lock and transaction as publication.
@@ -682,13 +764,7 @@ class SentimentCandidateSnapshotRepository:
     @staticmethod
     def _visible_manifest_query(snapshot_id, strategy_id, strategy_version, trade_date, decision_as_of):
         """A historical reader may see only information already published by its cutoff."""
-        conditions = [
-            "status='ready'",
-            "quality_status='passed'",
-            "published_at IS NOT NULL",
-            "published_at <= NOW()",
-            "decision_as_of <= published_at",
-        ]
+        conditions: list[str] = []
         params: list[Any] = []
         if snapshot_id:
             conditions.append("snapshot_id=%s")
@@ -704,14 +780,26 @@ class SentimentCandidateSnapshotRepository:
             params.append(_as_date(trade_date, field_name="trade_date"))
         if decision_as_of is not None:
             cutoff = _as_datetime(decision_as_of, field_name="decision_as_of")
-            conditions.extend(("decision_as_of<=%s", "published_at<=%s"))
+            # Legacy rows already enforce decision <= publication. For a new
+            # envelope both instants are validated again on decode.
+            conditions.append(
+                "IF(JSON_EXTRACT(metadata_json, '$.clock_v1') IS NULL, published_at<=%s, "
+                "CAST(metadata_json->>'$.clock_v1.published_at' AS DATETIME(6)) <= %s)"
+            )
             params.extend((cutoff, cutoff))
 
+        if snapshot_id or decision_as_of is not None:
+            source = "sentiment_candidate_snapshot_manifest manifest"
+            conditions.extend(("status='ready'", "quality_status='passed'", "published_at IS NOT NULL"))
+        else:
+            source = latest_manifest_pool(" AND ".join(conditions) or "TRUE")
+            conditions = []
+        conditions.append(VISIBLE_SQL)
         manifest_sql = f"""
-        SELECT *
-        FROM sentiment_candidate_snapshot_manifest
+        SELECT manifest.*
+        FROM {source}
         WHERE {' AND '.join(conditions)}
-        ORDER BY decision_as_of DESC, published_at DESC, id DESC
+        ORDER BY {LATEST_ORDER_SQL}
         LIMIT 1
         """
         return manifest_sql, params
@@ -781,6 +869,9 @@ class SentimentCandidateSnapshotRepository:
 
         manifest = self._decode_manifest(raw_manifest)
         candidates = tuple(self._decode_candidate(row) for row in raw_candidates)
+        if "clock_v1" in manifest["metadata_json"]:
+            for candidate in candidates:
+                _verify_signal_clocks(candidate, manifest["decision_as_of"])
         return PublishedSentimentSnapshot(manifest=manifest, candidates=candidates)
 
     @staticmethod
@@ -843,6 +934,25 @@ class SentimentCandidateSnapshotRepository:
             decoded[key] = _json_value(decoded.get(key), fallback)
         metadata = decoded.get("metadata_json")
         if isinstance(metadata, Mapping):
+            if "clock_v1" in metadata:
+                clocks = metadata["clock_v1"]
+                fields = ["decision_as_of", "generated_at"]
+                if decoded.get("status") == "ready":
+                    fields.append("published_at")
+                if not isinstance(clocks, dict) or set(clocks) != set(fields):
+                    raise SnapshotIntegrityError("invalid snapshot clock envelope")
+                for field in fields:
+                    stamp = _as_datetime(clocks[field], field_name=field)
+                    if str(stamp) != clocks[field]:
+                        raise SnapshotIntegrityError("non-canonical snapshot clock")
+                    _check_stored_clock(decoded.get(field), stamp, field)
+                    decoded[field] = stamp
+                audit = metadata.get("input_audit") or {}
+                if audit and audit.get("decision_as_of") != clocks["decision_as_of"]:
+                    raise SnapshotIntegrityError("decision and input audit disagree")
+                if (decoded["generated_at"] < decoded["decision_as_of"] or
+                        ("published_at" in fields and decoded["published_at"] < decoded["generated_at"])):
+                    raise SnapshotIntegrityError("inverted snapshot clocks")
             for key in (
                 "freshness_status",
                 "decision_data_version",
@@ -873,6 +983,11 @@ class SentimentCandidateSnapshotRepository:
             if isinstance(contract, Mapping):
                 for field in SELECTION_CONTRACT_FIELDS:
                     if field in contract:
-                        decoded[field] = contract[field]
+                        if field == "selected_price_quote_time" and contract[field] is not None:
+                            precise = _as_datetime(contract[field], field_name=field)
+                            _check_stored_clock(decoded.get(field), precise, field)
+                            decoded[field] = precise
+                        else:
+                            decoded[field] = contract[field]
         decoded["source_lineage"] = decoded["source_lineage_json"]
         return decoded

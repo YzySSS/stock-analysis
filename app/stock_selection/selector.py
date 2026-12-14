@@ -5,7 +5,6 @@ import math
 from datetime import datetime, time, timedelta
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from app.data_ingestion.market_opinion_repository import hydrate_sector_opinion_rows
 from app.data_ingestion.market_opinion_events import (
     ACTIONABLE_CONTENT_ROLES,
     CONFIRMED_EVENT_STATES,
@@ -1071,6 +1070,8 @@ class StockSelector:
             "realtime_mf_turnover_rate": realtime_mf_turnover_rate,
             "realtime_mf_quote_time": str(row["realtime_mf_quote_time"]) if row.get("realtime_mf_quote_time") else None,
             "realtime_mf_trade_date": str(row["realtime_mf_trade_date"]) if row.get("realtime_mf_trade_date") else None,
+            "realtime_mf_batch_id": row.get("realtime_mf_batch_id"),
+            "realtime_mf_collection_time": str(row["realtime_mf_collection_time"]) if row.get("realtime_mf_collection_time") else None,
             "realtime_mf_received_at": realtime_mf_received_at,
             "realtime_mf_source": realtime_mf_source,
             "realtime_mf_source_unit": realtime_mf_source_unit,
@@ -1333,7 +1334,7 @@ class StockSelector:
         )
         sectors, fund_rows = self.repository.load_market_opinion_rows(
             requested_as_of=(
-                requested_as_of_dt.strftime("%Y-%m-%d %H:%M:%S")
+                requested_as_of_dt.isoformat(sep=" ")
                 if requested_as_of_dt
                 else None
             ),
@@ -1342,14 +1343,13 @@ class StockSelector:
             excluded_sector_names=sorted(excluded_sector_names),
             decision_as_of=requested_as_of_dt,
         )
-        hydrate_sector_opinion_rows(sectors)
 
         diagnostics.update({
             "sector_count": len(sectors),
             "max_age_minutes": max_age_minutes,
             "allow_same_trade_date_stale": allow_same_trade_date_stale,
             "latest_candidate_trade_date": latest_candidate_trade_date,
-            "requested_as_of": requested_as_of_dt.strftime("%Y-%m-%d %H:%M:%S") if requested_as_of_dt else None,
+            "requested_as_of": requested_as_of_dt.isoformat(sep=" ") if requested_as_of_dt else None,
         })
         eligible_sectors: List[Dict[str, Any]] = []
         if not sectors:
@@ -1850,7 +1850,7 @@ class StockSelector:
             daily_kline_operator = "<=" if requested_as_of_dt.time() >= time(15, 5) else "<"
             cutoff_date = requested_as_of_dt.strftime("%Y-%m-%d")
             candidate_as_of_diagnostics = {
-                "requested_as_of": requested_as_of_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "requested_as_of": requested_as_of_dt.isoformat(sep=" "),
                 "daily_kline_date_operator": daily_kline_operator,
                 "daily_kline_cutoff_date": cutoff_date,
             }
@@ -1906,7 +1906,7 @@ class StockSelector:
                 )
             candidate["decision_clock_mode"] = clock_mode
             candidate["decision_as_of"] = (
-                requested_as_of_dt.strftime("%Y-%m-%d %H:%M:%S")
+                requested_as_of_dt.isoformat(sep=" ")
                 if requested_as_of_dt
                 else None
             )
@@ -2108,6 +2108,8 @@ class StockSelector:
             "realtime_mf_turnover_rate": item.get("realtime_mf_turnover_rate"),
             "realtime_mf_quote_time": item.get("realtime_mf_quote_time"),
             "realtime_mf_trade_date": item.get("realtime_mf_trade_date"),
+            "realtime_mf_batch_id": item.get("realtime_mf_batch_id"),
+            "realtime_mf_collection_time": item.get("realtime_mf_collection_time"),
             "realtime_mf_received_at": item.get("realtime_mf_received_at"),
             "realtime_mf_source": item.get("realtime_mf_source"),
             "realtime_mf_source_unit": item.get("realtime_mf_source_unit"),

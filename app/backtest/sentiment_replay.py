@@ -52,6 +52,45 @@ def number(value: Any) -> float | None:
         return None
 
 
+def _source_clocks(manifest, sources):
+    """Use a v1 audit only with agreeing immutable source metadata and storage."""
+    from app.stock_selection.sentiment_snapshot import _check_stored_clock
+
+    datasets = manifest["metadata_json"]["input_audit"]["datasets"]
+    by_id = {d["manifest_id"]: d for d in datasets}
+    if len(by_id) != len(datasets) or set(by_id) != {s["id"] for s in sources}:
+        raise ValueError("source audit membership mismatch")
+    precise = []
+    for row in sources:
+        source = dict(row)
+        audit = by_id[source["id"]]
+        meta = decoded(source["metadata_json"], dict)
+        if any(audit[key] != source[key] for key in ("batch_id", "dataset_name", "payload_hash")):
+            raise ValueError("source audit identity mismatch")
+        for field, key in (("source_event_time_max", "source_time"), ("received_at", "received_at")):
+            recorded = audit[key]
+            if recorded != meta["lineage_" + key]:
+                raise ValueError("source audit clock mismatch")
+            if recorded is None:
+                if (audit["required"] is not False or meta.get("required") is not False
+                        or source["quality_status"] != "missing"):
+                    raise ValueError("missing source clock")
+                if field == "source_event_time_max" and source[field] is None:
+                    continue
+                if (field != "received_at" or
+                        meta["manifest_received_at_semantics"] != "audit_observed_at_for_missing_optional_batch"):
+                    raise ValueError("invalid optional clock evidence")
+                # The existing missing-batch audit time is not a provider receipt.
+                recorded = str(manifest["decision_as_of"])
+            stamp = clock(recorded)
+            if str(stamp) != recorded or stamp > manifest["decision_as_of"]:
+                raise ValueError("invalid source precision or causality")
+            _check_stored_clock(source[field], stamp, field)
+            source[field] = stamp
+        precise.append(source)
+    return precise
+
+
 def validate_evidence(bundle: Mapping[str, Any]) -> tuple[datetime, list[dict]]:
     manifest = bundle["manifest"]
     rows = list(bundle["candidates"])
@@ -100,6 +139,7 @@ def validate_evidence(bundle: Mapping[str, Any]) -> tuple[datetime, list[dict]]:
             ("passed",) if required else ("passed", "partial")
         ):
             raise ValueError("source manifest not published/passed")
+    exact = "clock_v1" in decoded(manifest.get("metadata_json") or {}, dict)
     for row in rows:
         if row.get("snapshot_id") != manifest["snapshot_id"] or not row.get("row_hash"):
             raise ValueError("mixed candidate snapshot or missing row hash")
@@ -115,6 +155,9 @@ def validate_evidence(bundle: Mapping[str, Any]) -> tuple[datetime, list[dict]]:
             for field in ("source_time", "received_at"):
                 if not item.get(field) or clock(item[field]) > decision:
                     raise ValueError("candidate source clock after decision")
+                stored = "source_event_time_max" if field == "source_time" else "received_at"
+                if exact and clock(item[field]) != clock(source[stored]):
+                    raise ValueError("candidate and source clocks disagree")
     return publication, rows
 
 
@@ -251,6 +294,12 @@ class SentimentReplayRepository:
                 placeholders = ",".join(["%s"] * len(ids))
                 c.execute(f"SELECT * FROM source_batch_manifest WHERE id IN ({placeholders}) ORDER BY id", ids)
                 sources = c.fetchall() or []
+        from app.stock_selection.sentiment_snapshot import SentimentCandidateSnapshotRepository
+        if "clock_v1" in decoded(manifest.get("metadata_json") or {}, dict):
+            precise = SentimentCandidateSnapshotRepository._decode_manifest(manifest)
+            sources = _source_clocks(precise, sources)
+            for key in ("decision_as_of", "generated_at", "published_at"):
+                manifest[key] = precise[key]
         return {"manifest": manifest, "candidates": candidates, "sources": sources}
 
     def replay(self, snapshot_id: str, *, capture_inputs: bool = False, **kwargs) -> dict:
@@ -283,11 +332,12 @@ class SentimentReplayRepository:
     def list_snapshots(self, *, strategy_id: str, limit: int = 20) -> list[dict]:
         if strategy_id not in STRATEGIES or not 1 <= limit <= 50:
             raise ValueError('invalid strategy or snapshot list limit')
+        from app.stock_selection.sentiment_snapshot import DECISION_SQL, PUBLICATION_SQL, VISIBLE_SQL, LATEST_ORDER_SQL
         with self.connect() as conn:
             with conn.cursor() as c:
-                c.execute('''SELECT snapshot_id,strategy_id,strategy_version,decision_as_of,
-                    published_at,candidate_count,coverage_ratio FROM sentiment_candidate_snapshot_manifest
+                c.execute(f'''SELECT snapshot_id,strategy_id,strategy_version,{DECISION_SQL} AS decision_as_of,
+                    {PUBLICATION_SQL} AS published_at,candidate_count,coverage_ratio FROM sentiment_candidate_snapshot_manifest
                     WHERE strategy_id=%s AND status='ready' AND quality_status='passed'
                       AND published_at IS NOT NULL
-                    ORDER BY decision_as_of DESC LIMIT %s''', (strategy_id,limit))
+                    AND {VISIBLE_SQL} ORDER BY {LATEST_ORDER_SQL} LIMIT %s''', (strategy_id,limit))
                 return c.fetchall() or []

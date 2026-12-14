@@ -53,7 +53,7 @@ def _datetime(value: Any) -> datetime | None:
 
 
 def _text_datetime(value: datetime | None) -> str | None:
-    return value.strftime("%Y-%m-%d %H:%M:%S") if value else None
+    return value.isoformat(sep=" ") if value else None
 
 
 def _latest_at_or_before(value: Any, decision: datetime | None) -> bool | None:

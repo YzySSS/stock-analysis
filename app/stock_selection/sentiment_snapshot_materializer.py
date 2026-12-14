@@ -2223,6 +2223,7 @@ class SentimentSnapshotMaterializationService:
             "status": "success" if published.status == "ready" else "rejected",
             "snapshot_id": published.snapshot_id,
             "snapshot_status": published.status,
+            "published_at": str(published.published_at) if published.published_at else None,
             "quality_status": published.quality_status,
             "candidate_count": candidate_count,
             "strategy_id": audit.strategy_id,
@@ -2233,6 +2234,7 @@ class SentimentSnapshotMaterializationService:
             "expected_entity_count": audit.expected_entity_count,
             "covered_entity_count": audit.covered_entity_count,
             "clock_mode": audit.clock_mode,
+            "decision_clock_mode": audit.clock_mode,
             "source_manifest_ids": audit.source_manifest_ids,
             "validation": published.validation.as_dict(),
         }

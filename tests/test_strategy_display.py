@@ -78,4 +78,6 @@ class StrategyDisplayTests(unittest.TestCase):
         for current, prior in zip(calls, original_cursor.execute.call_args_list):
             self.assertEqual(normalize(current.args[0]), normalize(prior.args[0]))
             self.assertEqual(current.args[1:], prior.args[1:])
-        self.assertEqual(sum("FORCE INDEX" in call.args[0] for call in calls), 5)
+        self.assertEqual(sum("FORCE INDEX" in call.args[0] for call in calls), 6)
+        self.assertEqual(calls[0].args[0].count("FORCE INDEX (primary)"), 2)
+        self.assertIn("FROM stock_basic sb FORCE INDEX (primary)", calls[3].args[0])

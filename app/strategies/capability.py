@@ -16,29 +16,30 @@ from app.stock_selection.dataset_scope import (
     required_dataset_code_prefixes,
     sql_code_prefix_filter,
 )
+from app.stock_selection.sentiment_snapshot import (
+    DECISION_SQL, LATEST_ORDER_SQL, PUBLICATION_SQL, VISIBLE_SQL, latest_manifest_pool,
+)
 
 
-LATEST_PUBLISHED_SQL = """
+LATEST_PUBLISHED_SQL = f"""
 SELECT
     manifest.snapshot_id,
     manifest.strategy_id,
     manifest.strategy_version,
     manifest.trade_date,
-    manifest.decision_as_of,
+    latest.exact_decision AS decision_as_of,
     manifest.candidate_count,
     manifest.coverage_ratio,
-    manifest.published_at
+    latest.exact_publication AS published_at
 FROM sentiment_candidate_snapshot_manifest manifest
 INNER JOIN (
-    SELECT id AS latest_id, ROW_NUMBER() OVER (
+    SELECT id AS latest_id, {DECISION_SQL} AS exact_decision,
+        {PUBLICATION_SQL} AS exact_publication, ROW_NUMBER() OVER (
         PARTITION BY strategy_id, strategy_version
-        ORDER BY decision_as_of DESC, published_at DESC, id DESC
+        ORDER BY {LATEST_ORDER_SQL}
     ) AS position_no
-    FROM sentiment_candidate_snapshot_manifest
-    WHERE status='ready'
-      AND quality_status='passed'
-      AND published_at IS NOT NULL
-      AND published_at <= NOW() AND decision_as_of <= published_at
+    FROM {latest_manifest_pool()}
+    WHERE {VISIBLE_SQL}
 ) latest ON latest.latest_id=manifest.id AND latest.position_no=1
 """
 

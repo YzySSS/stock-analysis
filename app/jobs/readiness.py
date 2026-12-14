@@ -87,14 +87,25 @@ SELECT
 
 # Compare the factor partition with actual stock daily rows on the independently
 # due day; MAX(date) alone cannot prove that an ingestion batch completed.
+# The code/day keys are unique. Scan each due partition once rather than doing
+# two random index probes per stock. Only stocks with a positive daily close
+# contribute to the denominator, including those without a valid factor row.
 FACTOR_PARTITION_COVERAGE_SQL = """
-SELECT COUNT(*) AS expected_rows,
-       COUNT(CASE WHEN f.total_mv>0 AND f.circ_mv>0 AND f.turnover_rate>=0
-                  THEN f.code END) AS covered_rows
-FROM daily_kline dk
-INNER JOIN stock_basic sb ON sb.code=dk.code AND sb.instrument_type='stock'
-LEFT JOIN factor_input_daily f ON f.code=dk.code AND f.trade_date=dk.trade_date
-WHERE dk.trade_date=%s AND dk.close > 0
+SELECT COUNT(*) AS expected_rows, COALESCE(SUM(has_factor), 0) AS covered_rows
+FROM (
+    SELECT code, MAX(src=3) AS has_factor
+    FROM (
+        SELECT code, 1 AS src FROM daily_kline FORCE INDEX (idx_trade_date)
+        WHERE trade_date=%s AND close>0
+        UNION ALL
+        SELECT code, 2 AS src FROM stock_basic WHERE instrument_type='stock'
+        UNION ALL
+        SELECT code, 3 AS src FROM factor_input_daily FORCE INDEX (idx_factor_input_trade_date)
+        WHERE trade_date=%s AND total_mv>0 AND circ_mv>0 AND turnover_rate>=0
+    ) inputs
+    GROUP BY code
+    HAVING MAX(src=1) AND MAX(src=2)
+) matched
 """
 
 
@@ -491,8 +502,8 @@ def _data_snapshots(now: datetime | None = None) -> dict[str, Any]:
                 ),
             )
             calendar_row = cursor.fetchone() or {}
-            cursor.execute(FACTOR_PARTITION_COVERAGE_SQL,
-                           (calendar_row.get("expected_latest_trade_date"),))
+            due = calendar_row.get("expected_latest_trade_date")
+            cursor.execute(FACTOR_PARTITION_COVERAGE_SQL, (due, due))
             coverage_row = cursor.fetchone() or {}
     data = _serialize_data_snapshot(row)
     calendar = _serialize_independent_calendar_snapshot(

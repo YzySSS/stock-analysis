@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 from typing import Any, Callable, Sequence
 
+from app.data_ingestion.market_opinion_repository import hydrate_sector_opinion_rows
 from app.shared.db import mysql_conn, mysql_read_conn
 from app.stock_selection.source_windows import moneyflow_window_sql, quote_window_sql
 
@@ -396,6 +397,9 @@ class SelectionRepository:
                         """
                     )
                 fund_rows = cursor.fetchall() or []
+            # The normalized news, stocks and sources must share the caller's
+            # read view even if a refresh commits during paired evaluation.
+            hydrate_sector_opinion_rows(sectors, connection=conn)
         return sectors, fund_rows
 
     def load_sentiment_v06_event_rows(

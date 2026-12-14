@@ -16,7 +16,7 @@ CONTRACT = 'daily-selection-data-v2'
 FINANCIAL_FIELDS = ('roe', 'roa', 'grossprofit_margin', 'netprofit_margin',
                     'revenue_yoy', 'profit_yoy', 'eps')
 MONEY_FIELDS = ('inflow', 'outflow', 'net', 'amount', 'turnover_rate', 'quote_time',
-                'trade_date', 'received_at', 'source', 'source_unit')
+                'trade_date', 'received_at', 'source', 'source_unit', 'batch_id', 'collection_time')
 
 
 def _clock(value: Any) -> datetime | None:

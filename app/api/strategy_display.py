@@ -26,10 +26,12 @@ def get_display_dataset_snapshot() -> Dict[str, Any]:
 def _query_display_dataset_snapshot() -> Dict[str, Any]:
     with mysql_read_conn() as conn:
         with conn.cursor() as cursor:
+            # Universe counts need is_delisted for most rows. Scan stock_basic
+            # directly instead of probing its clustered row for each type match.
             cursor.execute(
                 f"""
                 SELECT
-                    (SELECT COUNT(*) FROM stock_basic WHERE instrument_type='stock' AND COALESCE(is_delisted, 0)=0) AS stock_count,
+                    (SELECT COUNT(*) FROM stock_basic FORCE INDEX (primary) WHERE instrument_type='stock' AND COALESCE(is_delisted, 0)=0) AS stock_count,
                     (
                         SELECT k.trade_date
                         FROM daily_kline k FORCE INDEX (idx_trade_date)
@@ -43,7 +45,7 @@ def _query_display_dataset_snapshot() -> Dict[str, Any]:
                         GROUP BY k.trade_date
                         HAVING COUNT(DISTINCT k.code) >= (
                             SELECT COUNT(*) * {STOCK_DAILY_COMPLETENESS_RATIO}
-                            FROM stock_basic
+                            FROM stock_basic FORCE INDEX (primary)
                             WHERE instrument_type='{STOCK_INSTRUMENT_TYPE}'
                               AND COALESCE(is_delisted, 0)=0
                         )
@@ -75,7 +77,7 @@ def _query_display_dataset_snapshot() -> Dict[str, Any]:
                     cursor.execute(
                         f"""
                         SELECT COUNT(*) AS count
-                        FROM stock_basic sb
+                        FROM stock_basic sb FORCE INDEX (primary)
                         WHERE sb.instrument_type='stock'
                           AND COALESCE(sb.is_delisted, 0)=0
                           {universe_filter_sql}
