@@ -100,7 +100,9 @@ def archiving_materializer(*, archive: EvidenceArchive | None = None):
     events = []
 
     class ArchivingInputs(MySQLSentimentSnapshotInputRepository):
-        def _register_selection_read_view(self, conn, audit, candidates):
+        capture_replay_evidence = True
+
+        def _register_selection_read_view(self, conn, audit, candidates, *, replay_evidence=None):
             batch = super()._register_selection_read_view(conn, audit, candidates)
             # The latest strategy is the full-input capture target. Older
             # versions run every 15 minutes: retain their selected snapshots,
@@ -114,11 +116,33 @@ def archiving_materializer(*, archive: EvidenceArchive | None = None):
             # Disk/quota/serialization failure must not roll back a valid
             # decision. Keep the failure visible in the enclosing task result.
             try:
-                ref = archive.put("inputs", {"rows": list(candidates),
-                    "captured_at": str(datetime.now()), "decision_as_of": str(audit.decision_as_of),
-                    "source_manifest_ids": audit.source_manifest_ids,
-                    "semantics": "actual_candidate_read_view_not_full_raw_news_archive"},
-                    key=batch.payload_hash)
+                envelope = {"rows": list(candidates), "captured_at": str(datetime.now()),
+                    "decision_as_of": str(audit.decision_as_of), "source_manifest_ids": audit.source_manifest_ids,
+                    "semantics": "actual_candidate_read_view_not_full_raw_news_archive"}
+                if replay_evidence:
+                    envelope["pit_v1"] = replay_evidence
+                try:
+                    ref = archive.put("inputs", envelope, key=batch.payload_hash)
+                except ValueError as exc:
+                    # Ancillary minutes must not crowd out the original input
+                    # envelope. Never bypass quotas or replace a sealed file.
+                    if "pit_v1" not in envelope or not any(reason in str(exc) for reason in (
+                        "per-file budget", "archive quota reached",
+                    )):
+                        raise
+                    events.append(archive_warning("pit_v1", exc))
+                    del envelope["pit_v1"]
+                    ref = archive.put("inputs", envelope, key=batch.payload_hash)
+                if "pit_v1" in envelope:
+                    # Inputs are keyed by scoring rows only. A reused file may
+                    # predate the sidecar or contain a different attachment.
+                    if ref["reused"]:
+                        stored = archive.load("inputs", batch.payload_hash)
+                        if digest(stored.get("pit_v1")) != digest(replay_evidence):
+                            events.append(archive_warning("pit_v1", ValueError("reused input PIT mismatch")))
+                            del envelope["pit_v1"]
+                    if "pit_v1" in envelope:
+                        ref["pit_sha256"] = digest({"inputs": batch.payload_hash, "pit_v1": replay_evidence})
                 events.append({"stage": "inputs", "status": "sealed", **ref})
             except Exception as exc:
                 events.append(archive_warning("inputs", exc))

@@ -12,17 +12,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.shared.db import mysql_conn
+from app.stock_selection.source_windows import COLLECTION_TTL_MINUTES
 from app.shared.mysql_lock import acquire_mysql_advisory_lock, release_mysql_advisory_lock
 from app.display_cache.events import TaskRunLogger
 from app.data_ingestion.providers.adapters.local import FLOW as SOURCE
 from app.data_ingestion.providers.adapters.ths import check_flow_batch
+from app.data_ingestion.providers.deadline import fetch_deadline
+from app.data_ingestion.providers.paging import fetch_code_frame
+from app.data_ingestion.providers.publication import fenced_upsert, publication, require_owner
 from app.data_ingestion.providers.executor import failure_reason
 from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
 
 TASK_NAME = "stock_realtime_moneyflow_update"
 LOCK_NAME = "stock_realtime_moneyflow_update_lock"
 SOURCE_UNIT = "元"
+FETCH_BUDGET_SECONDS = 90
 
 
 @dataclass
@@ -51,11 +55,10 @@ def is_trading_time(now: datetime) -> bool:
     return (dtime(9, 25) <= t <= dtime(11, 30)) or (dtime(13, 0) <= t <= dtime(15, 8))
 
 
-def _fetch_frame():
-    import akshare as ak
-
+def _fetch_frame(progress=None):
     try:
-        df = ak.stock_fund_flow_individual(symbol="即时")
+        with fetch_deadline(FETCH_BUDGET_SECONDS, SOURCE):
+            df = fetch_code_frame(progress)
     except Exception as exc:
         raise RuntimeError(f"realtime moneyflow source unavailable: {failure_reason(exc)}") from None
     received_at = datetime.now()
@@ -77,8 +80,9 @@ def convert_rows(df, now: datetime, received_at: datetime) -> list[RealtimeMoney
     return rows
 
 
-def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id: str) -> dict:
+def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id: str, lock_owner=None) -> dict:
     check_flow_batch(rows, batch_id)
+    require_owner(lock_owner, LOCK_NAME)
     current_trade_date = rows[0].trade_date
 
     values = [
@@ -126,43 +130,38 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id
         )
         for r in rows
     ]
-    snapshot_sql = """
+    snapshot_sql = fenced_upsert("""
     INSERT INTO stock_realtime_moneyflow_snapshot (
         code, source_code, name, trade_date, quote_time, latest_price, pct_chg, turnover_rate,
         inflow_amount, outflow_amount, net_amount, amount, source, source_unit,
         batch_id, received_at, provider_observed_at
     ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-    ON DUPLICATE KEY UPDATE
-        batch_id=VALUES(batch_id), received_at=VALUES(received_at), provider_observed_at=VALUES(provider_observed_at),
-        source_code=VALUES(source_code), name=VALUES(name), trade_date=VALUES(trade_date), quote_time=VALUES(quote_time),
-        latest_price=VALUES(latest_price), pct_chg=VALUES(pct_chg), turnover_rate=VALUES(turnover_rate),
-        inflow_amount=VALUES(inflow_amount), outflow_amount=VALUES(outflow_amount), net_amount=VALUES(net_amount),
-        amount=VALUES(amount), source=VALUES(source), source_unit=VALUES(source_unit), updated_at=CURRENT_TIMESTAMP
-    """
-    intraday_sql = """
+    """,
+        "batch_id provider_observed_at source_code name trade_date latest_price pct_chg turnover_rate inflow_amount outflow_amount net_amount amount source source_unit",
+        snapshot=True,
+    )
+    intraday_sql = fenced_upsert("""
     INSERT INTO stock_realtime_moneyflow_intraday (
         code, source_code, name, trade_date, quote_time, quote_minute, latest_price, pct_chg, turnover_rate,
         inflow_amount, outflow_amount, net_amount, amount, source, source_unit,
         batch_id, received_at, provider_observed_at
     ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-    ON DUPLICATE KEY UPDATE
-        batch_id=VALUES(batch_id), received_at=VALUES(received_at), provider_observed_at=VALUES(provider_observed_at),
-        source_code=VALUES(source_code), name=VALUES(name), quote_time=VALUES(quote_time), latest_price=VALUES(latest_price),
-        pct_chg=VALUES(pct_chg), turnover_rate=VALUES(turnover_rate), inflow_amount=VALUES(inflow_amount),
-        outflow_amount=VALUES(outflow_amount), net_amount=VALUES(net_amount), amount=VALUES(amount),
-        source=VALUES(source), source_unit=VALUES(source_unit)
-    """
+    """,
+        "batch_id provider_observed_at source_code name latest_price pct_chg turnover_rate inflow_amount outflow_amount net_amount amount source source_unit",
+        snapshot=False,
+    )
     cutoff = (date.today() - timedelta(days=max(retention_days - 1, 0))).isoformat()
-    with mysql_conn(dict_cursor=False) as conn:
-        with conn.cursor() as cursor:
-            cursor.executemany(snapshot_sql, values)
-            snapshot_rows = cursor.rowcount
-            cursor.execute("DELETE FROM stock_realtime_moneyflow_snapshot WHERE trade_date < %s", (current_trade_date,))
-            deleted_stale_snapshot_rows = cursor.rowcount
-            cursor.executemany(intraday_sql, intraday_values)
-            intraday_rows = cursor.rowcount
-            cursor.execute("DELETE FROM stock_realtime_moneyflow_intraday WHERE trade_date < %s", (cutoff,))
-            deleted_old_rows = cursor.rowcount
+    guard = dict(stamp=rows[0].quote_time, receipt=rows[0].received_at,
+                 ttl=timedelta(minutes=COLLECTION_TTL_MINUTES), moneyflow=True)
+    with publication(lock_owner, LOCK_NAME, count=len(rows), batch_id=batch_id, **guard) as cursor:
+        cursor.executemany(snapshot_sql, values)
+        snapshot_rows = cursor.rowcount
+        cursor.execute("DELETE FROM stock_realtime_moneyflow_snapshot WHERE trade_date < %s", (current_trade_date,))
+        deleted_stale_snapshot_rows = cursor.rowcount
+        cursor.executemany(intraday_sql, intraday_values)
+        intraday_rows = cursor.rowcount
+        cursor.execute("DELETE FROM stock_realtime_moneyflow_intraday WHERE trade_date < %s", (cutoff,))
+        deleted_old_rows = cursor.rowcount
     return {
         "snapshot_rows": snapshot_rows,
         "intraday_rows": intraday_rows,
@@ -190,17 +189,22 @@ def main() -> None:
     logger = TaskRunLogger()
     started = time.time()
     audit = None
+    progress = {"budget_seconds": FETCH_BUDGET_SECONDS}
     try:
         logger.start(TASK_NAME, run_id, {"retention_days": args.retention_days})
         mode = routing("moneyflow")
         requested_at = datetime.now()
-        df, received_at = _fetch_frame()
+        fetch_started = time.monotonic()
+        try:
+            df, received_at = _fetch_frame(progress)
+        finally:
+            progress["elapsed_seconds"] = round(time.monotonic() - fetch_started, 3)
         rows, audit = route_frame(
             provider=SOURCE, batch_id=run_id, frame=df, mode=mode,
             requested_at=requested_at, received_at=received_at, storage_type=RealtimeMoneyflowRow,
             legacy_rows=None,
         )
-        db_result = save_rows(rows, retention_days=args.retention_days, batch_id=run_id)
+        db_result = save_rows(rows, retention_days=args.retention_days, batch_id=run_id, lock_owner=lock_handle)
         elapsed = round(time.time() - started, 2)
         payload = {
             "run_id": run_id,
@@ -212,12 +216,14 @@ def main() -> None:
             "received_at": rows[0].received_at.isoformat(),
             "provider_time_verified": False,
             "source_audit": audit,
+            "transport": progress,
             **db_result,
         }
         logger.finish(TASK_NAME, run_id, "success", f"stock realtime moneyflow updated, rows={len(rows)}, elapsed={elapsed}s", payload)
         print(json.dumps(payload, ensure_ascii=False))
     except Exception as exc:
         payload = {"run_id": run_id, "status": "failed", "error_type": type(exc).__name__, "error": str(exc)[:500]}
+        payload["transport"] = progress
         if isinstance(exc, RejectedBatch):
             payload["source_audit"] = exc.audit
         elif audit is not None:

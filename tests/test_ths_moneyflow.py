@@ -23,6 +23,14 @@ ACTIVE = {"sz.000001": ("sz", "平安银行"), "sz.000002": ("sz", "万 科Ａ")
           "sz.002019": ("sz", "亿帆医药"), "sz.002045": ("sz", "国光电器")}
 
 
+def writer_owner(cursor, now=RECEIPT, *, name=flow.LOCK_NAME, count=1):
+    conn = Mock()
+    conn.cursor.return_value = cursor
+    conn.get_autocommit.return_value = False
+    cursor.fetchone_values.extend([(None, None, None), (21, 21, now), (count,), (21, 21, now)])
+    return SimpleNamespace(connection_id=21, name=name, released=False, conn=conn)
+
+
 def raw(code=2019, name="亿帆医药", **changes):
     return {"股票代码": code, "股票简称": name, "净额": "360.77万", "成交额": "3751.80万",
             "流入资金": "2047.09万", "流出资金": "1686.32万", "最新价": 8.41,
@@ -176,8 +184,7 @@ class THSRoutingTests(unittest.TestCase):
             self.assertEqual(shadow[0].net_amount, 3607700)
             self.assertEqual(route([raw()], "standard")[0][0].net_amount, 36077000000)
         cursor = FakeCursor()
-        with patch.object(flow, "mysql_conn", connection_factory(cursor)):
-            flow.save_rows(shadow, 1, batch_id="mf")
+        flow.save_rows(shadow, 1, batch_id="mf", lock_owner=writer_owner(cursor))
         self.assertEqual(len(cursor.executed_many), 2)
         for _, (values,) in cursor.executed_many:
             self.assertEqual(values[-9:], (20470900, 16863200, 3607700, 37518000,
@@ -258,7 +265,7 @@ class THSRoutingTests(unittest.TestCase):
             rows, _ = route([raw(), raw(batch_id="old", 净额=3)], mode, previous=previous)
             self.assertEqual([r.net_amount for r in rows], [3607700])
             self.assertEqual(route([], mode, previous=previous)[0], [])
-        with patch.object(flow, "mysql_conn") as connection:
+        with patch.object(flow, "publication") as connection:
             for change in (dict(quote_minute="2026-12-14 13:04:00"), dict(provider_observed_at=REQUEST),
                            dict(received_at=RECEIPT + timedelta(microseconds=1)), dict(trade_date="2026-12-13")):
                 mixed = [previous[0], replace(previous[0], code="sz.000001", **change)]
@@ -302,13 +309,13 @@ class THSRoutingTests(unittest.TestCase):
 
     def _check_main_writes(self, mode):
         cursor = FakeCursor()
+        owner = writer_owner(cursor)
         fetch = Mock(return_value=(frame([raw(), raw(), raw(3999)]), RECEIPT))
         logger = Mock()
         with patch.object(sys, "argv", ["update", "--force"]), patch.object(flow, "datetime") as clock, \
              patch.object(flow, "_fetch_frame", fetch), patch.object(flow, "routing", return_value=mode), \
-             patch.object(flow, "TaskRunLogger", return_value=logger), patch.object(flow, "acquire_mysql_advisory_lock"), \
-             patch.object(flow, "release_mysql_advisory_lock", return_value=None), patch("builtins.print"), \
-             patch.object(flow, "mysql_conn", connection_factory(cursor)):
+             patch.object(flow, "TaskRunLogger", return_value=logger), patch.object(flow, "acquire_mysql_advisory_lock", return_value=owner), \
+             patch.object(flow, "release_mysql_advisory_lock", return_value=None), patch("builtins.print"):
             clock.now.return_value = REQUEST
             flow.main()
         fetch.assert_called_once()

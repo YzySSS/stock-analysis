@@ -17,6 +17,7 @@ from app.stock_selection.sentiment_snapshot_materializer import (
 from app.stock_selection.source_windows import daily_reference_error, quote_window_sql
 from scripts import run_realtime_moneyflow_update as flow
 from scripts import run_realtime_snapshot_update as spot
+from tests.test_ths_moneyflow import writer_owner
 from tests.test_selection_repository import FakeCursor, connection_factory
 from tests.test_sentiment_snapshot_materializer import input_audit, source_batch
 
@@ -37,7 +38,7 @@ class IngestionClockTests(unittest.TestCase):
         self.assertEqual([r.freshness_seconds for r in rows], [181, 180, 30])
         self.assertEqual([r.is_stale for r in rows], [1, 0, 0])
         self.assertEqual((rows[-1].amount, rows[-1].pct_chg), (0, 0))
-        with patch.object(spot, "mysql_conn") as connect:
+        with patch.object(spot, "publication") as connect:
             for batch in (rows[:1], [], spot.convert_rows(None, NOW)):
                 with self.assertRaisesRegex(ValueError, "previous snapshot retained"):
                     spot.save_rows(batch, "realtime_snapshot_test")
@@ -61,13 +62,11 @@ class IngestionClockTests(unittest.TestCase):
             empty=False,
             to_dict=lambda _: [{"股票代码": "600000", "净额": 0, "成交额": 10}],
         )
-        ak = SimpleNamespace(stock_fund_flow_individual=lambda **_: source)
-        with patch.dict(sys.modules, {"akshare": ak}), patch.object(flow, "datetime") as clock, \
-             patch.object(flow, "mysql_conn", connection_factory(cursor)):
+        with patch.object(flow, "fetch_code_frame", return_value=source), patch.object(flow, "datetime") as clock:
             for i in (1, 2):
                 clock.now.return_value = NOW + timedelta(seconds=i)
                 rows = flow.fetch_rows(NOW)
-                flow.save_rows(rows, 1, batch_id=f"mf-{i}")
+                flow.save_rows(rows, 1, batch_id=f"mf-{i}", lock_owner=writer_owner(cursor, clock.now.return_value))
                 self.assertEqual(rows[0].net_amount, 0)
             with self.assertRaisesRegex(ValueError, "empty"):
                 flow.save_rows([], 1, batch_id="bad")
@@ -76,7 +75,8 @@ class IngestionClockTests(unittest.TestCase):
             i = 1 + index // 2
             self.assertEqual(sql.count("%s"), len(payload[0]))
             self.assertEqual(payload[0][-3:], (f"mf-{i}", NOW + timedelta(seconds=i), None))
-            self.assertIn("received_at=VALUES(received_at)", sql)
+            self.assertIn("received_at=IF(VALUES(quote_time) >= quote_time", sql)
+            self.assertTrue(sql.endswith(", VALUES(received_at), received_at)"))
             self.assertNotIn("created_at=", sql)
 
     def test_migration_adds_nullable_clocks_and_resumes_without_backfill(self):

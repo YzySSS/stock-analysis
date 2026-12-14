@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import inspect
-import sys
 import unittest
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.api.routes import stocks, system
@@ -88,11 +86,7 @@ class MoneyflowFreshnessTests(unittest.TestCase):
         self.assertNotIn("DELETE FROM market_sector_fund_flow_intraday WHERE trade_date =", sector_source)
 
     def test_realtime_source_failure_is_not_logged_as_empty_success(self):
-        broken_akshare = SimpleNamespace(
-            stock_fund_flow_individual=lambda **_kwargs: (_ for _ in ()).throw(ConnectionError("source down"))
-        )
-
-        with patch.dict(sys.modules, {"akshare": broken_akshare}):
+        with patch.object(run_realtime_moneyflow_update, "fetch_code_frame", side_effect=ConnectionError("source down")):
             with self.assertRaisesRegex(RuntimeError, "source unavailable"):
                 run_realtime_moneyflow_update.fetch_rows(datetime(2026, 7, 21, 10, 0, 0))
 

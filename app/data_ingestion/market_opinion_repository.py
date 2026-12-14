@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 from contextlib import nullcontext
@@ -301,7 +302,9 @@ def save_sector_summaries_normalized(
     return totals
 
 
-def hydrate_sector_opinion_rows(rows: list[dict[str, Any]], *, connection=None) -> list[dict[str, Any]]:
+def hydrate_sector_opinion_rows(
+    rows: list[dict[str, Any]], *, connection=None, replay_evidence: dict | None = None,
+) -> list[dict[str, Any]]:
     if not rows:
         return rows
     normalized_ids = [
@@ -329,13 +332,18 @@ def hydrate_sector_opinion_rows(rows: list[dict[str, Any]], *, connection=None) 
                 normalized_ids,
             )
             stock_rows = cursor.fetchall() or []
+            identity_columns = (
+                "raw.item_id, raw.url, raw.updated_at AS raw_updated_at, ref.created_at AS ref_created_at,"
+                " CASE WHEN ref.scope_type='stock' THEN raw.raw_json END AS pit_raw,"
+                if replay_evidence is not None else ""
+            )
             cursor.execute(
                 f"""
                 SELECT ref.snapshot_id, ref.scope_type, ref.stock_code, ref.rank_no, ref.raw_id,
                        ref.impact_score, ref.signed_score, ref.timeliness_score,
                        ref.timeliness_level, ref.age_days, ref.effective_until,
                        COALESCE(ref.published_at, raw.published_at, raw.first_seen_at, raw.crawl_time) AS published_at,
-                       ref.fallback_json,
+                       ref.fallback_json, {identity_columns}
                        raw.title, raw.source_id, raw.source_name, raw.direction, raw.event_type
                 FROM sector_opinion_news_ref ref
                 LEFT JOIN market_opinion_raw raw ON raw.id=ref.raw_id
@@ -355,6 +363,31 @@ def hydrate_sector_opinion_rows(rows: list[dict[str, Any]], *, connection=None) 
                 normalized_ids,
             )
             source_rows = cursor.fetchall() or []
+
+    if replay_evidence is not None:
+        # Separate from the hydrated scoring payload. published_at in this
+        # query is an effective clock, never a verified publication by itself.
+        sectors = {row["id"]: row for row in rows if row.get("id") in normalized_ids}
+        refs = []
+        for row in news_rows:
+            if row.get("scope_type") != "stock" or not row.get("raw_id"):
+                continue
+            sector = sectors.get(row["snapshot_id"], {})
+            vendor = _decode_json(row.pop("pit_raw", None), None)
+            if not isinstance(vendor, dict) or not vendor:
+                continue
+            try:
+                raw = json.dumps(vendor, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            except (TypeError, ValueError):
+                continue
+            ref = {key: row.get(key) for key in (
+                "stock_code", "raw_id", "source_id", "title", "published_at", "item_id",
+                "url", "raw_updated_at", "ref_created_at", "snapshot_id", "rank_no",
+            )}
+            ref.update({key: sector.get(key) for key in ("sector_type", "sector_name", "as_of_datetime")})
+            ref["vendor_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
+            refs.append(ref)
+        replay_evidence["news_refs"] = refs
 
     stocks_by_snapshot: dict[int, list[dict[str, Any]]] = defaultdict(list)
     stock_lookup: dict[tuple[int, str], dict[str, Any]] = {}

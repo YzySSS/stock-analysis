@@ -171,12 +171,23 @@ class SupplementTests(unittest.TestCase):
         with self.assertRaises(ValueError):daily_selector_factory('a_share_sentiment_v05',{},MagicMock())
 
     def test_upsert_only_snapshot_advances_last_persistence_clock(self):
-        for path in ['scripts/run_realtime_moneyflow_update.py','scripts/run_market_fund_flow_update.py']:
-            source=Path(path).read_text()
-            snapshot,intraday=source.split('intraday_sql =',1)
-            self.assertIn('updated_at=CURRENT_TIMESTAMP',snapshot)
-            self.assertNotIn('updated_at=CURRENT_TIMESTAMP',intraday)
-            self.assertNotIn('created_at=VALUES',source)
+        from scripts import run_realtime_moneyflow_update as worker
+        from tests.test_ths_moneyflow import prepare, raw, writer_owner
+
+        cursor = FakeCursor()
+        worker.save_rows(prepare([raw()]).rows, retention_days=1, batch_id="mf", lock_owner=writer_owner(cursor))
+        (snapshot, _), (intraday, _) = cursor.executed_many
+        self.assertIn("updated_at=IF(VALUES(quote_time) >= quote_time AND "
+                      "(received_at IS NULL OR VALUES(received_at) > received_at), CURRENT_TIMESTAMP, updated_at)",
+                      snapshot)
+        self.assertNotIn("updated_at=", intraday)
+        self.assertNotIn("created_at=", snapshot + intraday)
+
+        source = Path("scripts/run_market_fund_flow_update.py").read_text()
+        snapshot, intraday = source.split("intraday_sql =", 1)
+        self.assertIn("updated_at=CURRENT_TIMESTAMP", snapshot)
+        self.assertNotIn("updated_at=CURRENT_TIMESTAMP", intraday)
+        self.assertNotIn("created_at=VALUES", source)
 
 
 class ActualStrategyContractTests(unittest.TestCase):

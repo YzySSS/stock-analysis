@@ -4,11 +4,9 @@ import argparse
 import json
 import math
 import os
-import signal
 import sys
-import threading
 import time
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
@@ -18,11 +16,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.shared.db import mysql_conn
+from app.shared.file_lock import lock_until_close
 from app.shared.mysql_lock import acquire_mysql_advisory_lock, release_mysql_advisory_lock
 from app.display_cache.events import TaskRunLogger
 from app.data_ingestion.realtime_lifecycle import ensure_intraday_hot_partition
 from app.data_ingestion.providers.adapters.local import SPOT as SOURCE
+from app.data_ingestion.providers.deadline import RealtimeFetchTimeout, fetch_deadline
+from app.data_ingestion.providers.publication import fenced_upsert, publication, require_owner
 from app.data_ingestion.providers.executor import failure_reason
 from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
 
@@ -30,10 +30,6 @@ TASK_NAME = "stock_realtime_snapshot_update"
 LOCK_NAME = "stock_realtime_snapshot_update_lock"
 STATE_FILE = PROJECT_ROOT / "logs" / "realtime_snapshot_state.json"
 STALE_AFTER_SECONDS = 180
-
-
-class RealtimeFetchTimeout(TimeoutError):
-    pass
 
 
 @dataclass
@@ -69,7 +65,9 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary = STATE_FILE.with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(STATE_FILE)
 
 
 def parse_dt(value: str | None) -> datetime | None:
@@ -155,88 +153,17 @@ def minute_floor(dt: datetime) -> datetime:
     return dt.replace(second=0, microsecond=0)
 
 
-@contextmanager
-def fetch_deadline(timeout_seconds: float):
-    timeout = max(float(timeout_seconds), 0.0)
-    if timeout <= 0:
-        yield
-        return
+def _refused_connection(error):
+    # requests -> urllib3 MaxRetryError.reason -> NewConnectionError.__cause__.
+    # Do not retry a wrapped read timeout, HTTP error or generic failure.
+    from requests.exceptions import ConnectionError as HTTPConnectionError
 
-    timeout_message = f"stock_zh_a_spot exceeded {timeout:g}s hard timeout"
-    is_main_thread = threading.current_thread() is threading.main_thread()
-    has_posix_alarm = is_main_thread and all(
-        hasattr(signal, attribute)
-        for attribute in ("SIGALRM", "ITIMER_REAL", "setitimer")
-    )
-
-    if has_posix_alarm:
-        previous_handler = signal.getsignal(signal.SIGALRM)
-
-        def handle_timeout(_signum, _frame):
-            raise RealtimeFetchTimeout(timeout_message)
-
-        signal.signal(signal.SIGALRM, handle_timeout)
-        signal.setitimer(signal.ITIMER_REAL, timeout)
-        try:
-            yield
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous_handler)
-        return
-
-    # Windows does not expose SIGALRM/setitimer.  SIGINT raised from a timer
-    # thread wakes the CPython main thread even while it is in time.sleep or a
-    # blocking socket wait, so it provides the closest equivalent without
-    # installing another service or spawning a subprocess for every request.
-    if is_main_thread and hasattr(signal, "SIGINT") and hasattr(signal, "raise_signal"):
-        expired = threading.Event()
-        active = threading.Event()
-        active.set()
-        previous_handler = signal.getsignal(signal.SIGINT)
-
-        def handle_timeout(signum, frame):
-            if expired.is_set():
-                raise RealtimeFetchTimeout(timeout_message)
-            if callable(previous_handler):
-                previous_handler(signum, frame)
-                return
-            if previous_handler == signal.SIG_IGN:
-                return
-            raise KeyboardInterrupt
-
-        def expire() -> None:
-            if not active.is_set():
-                return
-            expired.set()
-            signal.raise_signal(signal.SIGINT)
-
-        timer = threading.Timer(timeout, expire)
-        timer.daemon = True
-        signal.signal(signal.SIGINT, handle_timeout)
-        timer.start()
-        try:
-            yield
-        finally:
-            active.clear()
-            timer.cancel()
-            try:
-                timer.join()
-            finally:
-                signal.signal(signal.SIGINT, previous_handler)
-        return
-
-    # Python only permits signal handlers in the main thread.  Calls made from
-    # a worker thread still receive a deterministic timeout error once control
-    # returns to Python, instead of failing with ValueError/AttributeError.
-    started_at = time.monotonic()
-    try:
-        yield
-    except BaseException as exc:
-        if time.monotonic() - started_at >= timeout:
-            raise RealtimeFetchTimeout(timeout_message) from exc
-        raise
-    if time.monotonic() - started_at >= timeout:
-        raise RealtimeFetchTimeout(timeout_message)
+    if isinstance(error, ConnectionRefusedError):
+        return True
+    if not isinstance(error, HTTPConnectionError) or not error.args:
+        return False
+    reason = getattr(error.args[0], "reason", None)
+    return isinstance(getattr(reason, "__cause__", None), ConnectionRefusedError)
 
 
 def fetch_spot_rows(
@@ -247,27 +174,22 @@ def fetch_spot_rows(
     *,
     quiet_source_output: bool = True,
 ):
-    last_error: Exception | None = None
-    for attempt in range(1, max(1, attempts) + 1):
-        try:
-            with open(os.devnull, "w", encoding="utf-8") as sink:
-                output_context = (
-                    redirect_stdout(sink),
-                    redirect_stderr(sink),
-                ) if quiet_source_output else ()
-                with fetch_deadline(timeout_seconds):
-                    if output_context:
-                        with output_context[0], output_context[1]:
-                            return ak_module.stock_zh_a_spot()
-                    return ak_module.stock_zh_a_spot()
-        except Exception as exc:
-            last_error = exc
-            if attempt >= max(1, attempts):
-                raise
-            time.sleep(max(0, retry_seconds))
-    if last_error:
-        raise last_error
-    raise RuntimeError("stock_zh_a_spot returned no data")
+    # A timeout is the budget for the entire batch, not each retry.
+    # Only explicitly requested retries of early connection failures are allowed.
+    with fetch_deadline(timeout_seconds):
+        with open(os.devnull, "w", encoding="utf-8") as sink:
+            for attempt in range(max(1, attempts)):
+                try:
+                    if not quiet_source_output:
+                        return ak_module.stock_zh_a_spot()
+                    with redirect_stdout(sink), redirect_stderr(sink):
+                        return ak_module.stock_zh_a_spot()
+                except Exception as exc:
+                    progress = getattr(ak_module, "progress", None)
+                    if (attempt + 1 >= attempts or not _refused_connection(exc)
+                            or (isinstance(progress, dict) and progress.get("stage", "count") != "count")):
+                        raise
+                    time.sleep(max(0, retry_seconds))
 
 
 def convert_rows(df, now: datetime) -> list[RealtimeRow]:
@@ -309,14 +231,27 @@ def convert_rows(df, now: datetime) -> list[RealtimeRow]:
     return rows
 
 
-def save_rows(rows: list[RealtimeRow], batch_id: str) -> dict:
+def save_rows(rows: list[RealtimeRow], batch_id: str, lock_owner=None) -> dict:
     if not any(not row.is_stale and (row.latest_price or 0) > 0 for row in rows):
         raise ValueError("empty or entirely stale/unpriced realtime batch; previous snapshot retained")
 
-    created_partitions: list[str] = []
-    for trade_date in sorted({row.trade_date for row in rows if row.trade_date}):
-        created_partitions.extend(ensure_intraday_hot_partition(trade_date))
+    require_owner(lock_owner, LOCK_NAME)
+    if not batch_id.strip() or len(batch_id) > 64 or len({row.code for row in rows}) != len(rows):
+        raise ValueError("duplicate or invalid quote batch")
+    receipt = datetime.fromisoformat(rows[0].received_at)
+    for row in rows:
+        quote = datetime.fromisoformat(row.quote_time)
+        # DATETIME(0) rounds fractional inputs in MySQL. The collector
+        # already floors both clocks and ceils age from the precise receipt.
+        if (row.received_at != rows[0].received_at or receipt.microsecond or quote.microsecond
+                or quote.tzinfo or receipt.tzinfo or quote > receipt or quote.date() != receipt.date()
+                or row.trade_date != receipt.date().isoformat()
+                or row.freshness_seconds not in ((receipt - quote).seconds, (receipt - quote).seconds + 1)
+                or row.is_stale != int(row.freshness_seconds > STALE_AFTER_SECONDS)
+                or row.quote_minute != quote.strftime("%Y-%m-%d %H:%M:00")):
+            raise ValueError("mixed or invalid quote clock")
 
+    created_partitions: list[str] = []
     values = [
         (
             r.code,
@@ -371,40 +306,39 @@ def save_rows(rows: list[RealtimeRow], batch_id: str) -> dict:
         for r in rows
     ]
 
-    snapshot_sql = """
+    snapshot_sql = fenced_upsert("""
     INSERT INTO stock_realtime_snapshot (
         code, source_code, name, trade_date, quote_time, latest_price, change_amount, pct_chg,
         bid_price, ask_price, pre_close, open_price, high_price, low_price, volume, amount,
         batch_id, received_at, freshness_seconds, is_stale, source
     ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-    ON DUPLICATE KEY UPDATE
-        source_code=VALUES(source_code), name=VALUES(name), trade_date=VALUES(trade_date), quote_time=VALUES(quote_time),
-        latest_price=VALUES(latest_price), change_amount=VALUES(change_amount), pct_chg=VALUES(pct_chg),
-        bid_price=VALUES(bid_price), ask_price=VALUES(ask_price), pre_close=VALUES(pre_close), open_price=VALUES(open_price),
-        high_price=VALUES(high_price), low_price=VALUES(low_price), volume=VALUES(volume), amount=VALUES(amount),
-        batch_id=VALUES(batch_id), received_at=VALUES(received_at), freshness_seconds=VALUES(freshness_seconds),
-        is_stale=VALUES(is_stale), source=VALUES(source)
-    """
-    intraday_sql = """
+    """,
+        "source_code name trade_date latest_price change_amount pct_chg bid_price ask_price pre_close open_price high_price low_price volume amount batch_id freshness_seconds is_stale source",
+        snapshot=True,
+    )
+    intraday_sql = fenced_upsert("""
     INSERT INTO stock_realtime_intraday (
         code, source_code, name, trade_date, quote_time, quote_minute, latest_price, change_amount, pct_chg,
         bid_price, ask_price, pre_close, open_price, high_price, low_price, volume, amount,
         batch_id, received_at, freshness_seconds, is_stale, source
     ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-    ON DUPLICATE KEY UPDATE
-        source_code=VALUES(source_code), name=VALUES(name), quote_time=VALUES(quote_time), latest_price=VALUES(latest_price),
-        change_amount=VALUES(change_amount), pct_chg=VALUES(pct_chg), bid_price=VALUES(bid_price), ask_price=VALUES(ask_price),
-        pre_close=VALUES(pre_close), open_price=VALUES(open_price), high_price=VALUES(high_price), low_price=VALUES(low_price),
-        volume=VALUES(volume), amount=VALUES(amount), batch_id=VALUES(batch_id), received_at=VALUES(received_at),
-        freshness_seconds=VALUES(freshness_seconds), is_stale=VALUES(is_stale), source=VALUES(source)
-    """
+    """,
+        "source_code name latest_price change_amount pct_chg bid_price ask_price pre_close open_price high_price low_price volume amount batch_id freshness_seconds is_stale source",
+        snapshot=False,
+    )
     latest_trade_date = max((r.trade_date for r in rows if r.trade_date), default=None)
-    with mysql_conn(dict_cursor=False) as conn:
-        with conn.cursor() as cursor:
-            cursor.executemany(snapshot_sql, values)
-            snapshot_rows = cursor.rowcount
-            cursor.executemany(intraday_sql, intraday_values)
-            intraday_rows = cursor.rowcount
+    latest = max((r for r in rows if not r.is_stale and (r.latest_price or 0) > 0),
+                 key=lambda r: r.quote_time)
+    guard = dict(stamp=latest.quote_time, receipt=latest.received_at,
+                 ttl=timedelta(seconds=STALE_AFTER_SECONDS), moneyflow=False)
+    with publication(lock_owner, LOCK_NAME, count=len(rows), batch_id=batch_id, **guard) as cursor:
+        # Existing partition maintenance uses its own connection, never
+        # implicit-commit DDL on the lock/transaction session.
+        created_partitions.extend(ensure_intraday_hot_partition(latest_trade_date))
+        cursor.executemany(snapshot_sql, values)
+        snapshot_rows = cursor.rowcount
+        cursor.executemany(intraday_sql, intraday_values)
+        intraday_rows = cursor.rowcount
     return {
         "snapshot_rows": snapshot_rows,
         "intraday_rows": intraday_rows,
@@ -449,28 +383,22 @@ def main() -> None:
     )
     parser.add_argument("--failure-threshold", type=int, default=3)
     parser.add_argument("--degraded-minutes", type=int, default=5)
-    parser.add_argument("--fetch-attempts", type=int, default=2, help="retry AkShare realtime fetch for transient source errors")
+    parser.add_argument("--fetch-attempts", type=int, default=1, help="max connection attempts in one batch budget")
     parser.add_argument("--fetch-retry-seconds", type=float, default=2.0)
-    parser.add_argument("--fetch-timeout-seconds", type=float, default=50.0, help="hard timeout for each AkShare call")
+    parser.add_argument("--fetch-timeout-seconds", type=float, default=50.0, help="total fetch budget; includes all pages and backoff")
     parser.add_argument("--show-source-progress", action="store_true", help="show AkShare progress output for manual debugging")
     args = parser.parse_args()
 
+    if not math.isfinite(args.fetch_timeout_seconds) or args.fetch_timeout_seconds <= 0:
+        parser.error("a positive finite total fetch timeout is required")
     now = datetime.now()
     run_id = f"realtime_snapshot_{now.strftime('%Y%m%d_%H%M%S_%f')}"
     logger = TaskRunLogger()
-    state = load_state()
 
     if not args.force and not is_trading_time(now):
         payload = {"reason": "outside_trading_time", "now": now.isoformat(timespec="seconds")}
         print(json.dumps({"status": "skipped", **payload}, ensure_ascii=False))
         return
-
-    if not args.force:
-        should_skip, reason = should_skip_for_degrade(now, state)
-        if should_skip:
-            payload = {"reason": reason, "state": state}
-            print(json.dumps({"status": "skipped", **payload}, ensure_ascii=False))
-            return
 
     lock_handle = acquire_mysql_advisory_lock(LOCK_NAME)
     if lock_handle is None:
@@ -478,16 +406,43 @@ def main() -> None:
         print(json.dumps({"status": "skipped", **payload}, ensure_ascii=False))
         return
 
-    started = time.time()
     try:
+        # Keep the local read-modify-replace serialized even across a lost
+        # database connection. A second run must never race the stale owner.
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with STATE_FILE.with_suffix(".lock").open("a") as state_lock:
+            try:
+                lock_until_close(state_lock, blocking=False)
+            except BlockingIOError:
+                print(json.dumps({"status": "skipped", "reason": "previous_run_still_running"}))
+                return
+            _collect(args, logger, run_id, now, lock_handle)
+    finally:
+        release_error = release_mysql_advisory_lock(lock_handle)
+        if release_error:
+            print(json.dumps({"status": "warning", "reason": "release_lock_failed", "error": release_error}, ensure_ascii=False), file=sys.stderr)
+
+
+def _collect(args, logger, run_id, now, lock_handle):
+    started = time.time()
+    state = {}
+    published = False
+    progress = {"budget_seconds": args.fetch_timeout_seconds}
+    try:
+        state = load_state()
+        should_skip, reason = should_skip_for_degrade(now, state)
+        if not args.force and should_skip:
+            print(json.dumps({"status": "skipped", "reason": reason, "state": state}, ensure_ascii=False))
+            return
         logger.start(TASK_NAME, run_id, {"retention_days": args.retention_days, "state": state})
-        import akshare as ak
+        from app.data_ingestion.providers.paging import SinaSpot
 
         mode = routing("quote")
         requested_at = datetime.now()
+        fetch_started = time.monotonic()
         try:
             df = fetch_spot_rows(
-                ak,
+                SinaSpot(progress),
                 args.fetch_attempts,
                 args.fetch_retry_seconds,
                 args.fetch_timeout_seconds,
@@ -495,13 +450,18 @@ def main() -> None:
             )
         except Exception as exc:
             raise RuntimeError(f"quote source unavailable: {failure_reason(exc)}") from None
+        finally:
+            progress["elapsed_seconds"] = round(time.monotonic() - fetch_started, 3)
         received_at = datetime.now()
+        if requested_at.date() != received_at.date() or received_at < requested_at:
+            raise ValueError("invalid collector clock")
         rows, audit = route_frame(
             provider=SOURCE, batch_id=run_id, frame=df, mode=mode,
             requested_at=requested_at, received_at=received_at, storage_type=RealtimeRow,
             legacy_rows=convert_rows(df, received_at) if mode != "standard" else None,
         )
-        db_result = save_rows(rows, batch_id=run_id)
+        db_result = save_rows(rows, batch_id=run_id, lock_owner=lock_handle)
+        published = True
         elapsed = round(time.time() - started, 2)
         state = mark_success(state, datetime.now())
         latest_quote_time = max((r.quote_time for r in rows), default=None)
@@ -513,6 +473,7 @@ def main() -> None:
             "source_audit": audit,
             "stale_rows": sum(row.is_stale for row in rows),
             "elapsed_seconds": elapsed,
+            "transport": progress,
             "latest_quote_time": latest_quote_time,
             "retention_days": args.retention_days,
             **db_result,
@@ -521,12 +482,14 @@ def main() -> None:
         print(json.dumps(payload, ensure_ascii=False))
     except Exception as exc:
         elapsed = round(time.time() - started, 2)
-        state = mark_failure(state, datetime.now(), exc, args.failure_threshold, args.degraded_minutes)
+        if not published:
+            state = mark_failure(state, datetime.now(), exc, args.failure_threshold, args.degraded_minutes)
         payload = {
             "run_id": run_id,
             "status": "failed",
             "source_audit": exc.audit if isinstance(exc, RejectedBatch) else None,
             "elapsed_seconds": elapsed,
+            "transport": progress,
             "error_type": type(exc).__name__,
             "error": str(exc)[:500],
             "state": state,
@@ -534,10 +497,6 @@ def main() -> None:
         logger.finish(TASK_NAME, run_id, "failed", str(exc)[:500], payload)
         print(json.dumps(payload, ensure_ascii=False))
         raise
-    finally:
-        release_error = release_mysql_advisory_lock(lock_handle)
-        if release_error:
-            print(json.dumps({"status": "warning", "reason": "release_lock_failed", "error": release_error}, ensure_ascii=False), file=sys.stderr)
 
 
 if __name__ == "__main__":

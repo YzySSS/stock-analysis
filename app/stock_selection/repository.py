@@ -35,8 +35,10 @@ class SelectionRepository:
         self,
         connection_factory: ConnectionFactory | None = None,
         read_connection_factory: ConnectionFactory | None = None,
+        replay_evidence: dict | None = None,
     ) -> None:
         self._connection_factory = connection_factory or mysql_conn
+        self._replay_evidence = replay_evidence
         # A borrowed connection (the snapshot materializer) must keep reads in
         # the caller's REPEATABLE READ transaction. Normal reads use the
         # rollback-on-exit context and never issue meaningless commits.
@@ -399,7 +401,7 @@ class SelectionRepository:
                 fund_rows = cursor.fetchall() or []
             # The normalized news, stocks and sources must share the caller's
             # read view even if a refresh commits during paired evaluation.
-            hydrate_sector_opinion_rows(sectors, connection=conn)
+            hydrate_sector_opinion_rows(sectors, connection=conn, replay_evidence=self._replay_evidence)
         return sectors, fund_rows
 
     def load_sentiment_v06_event_rows(
@@ -581,10 +583,11 @@ class SelectionRepository:
             else str(decision_as_of)[:10]
         )
         placeholders = ",".join(["%s"] * len(normalized_codes))
+        evidence_column = ", created_at" if self._replay_evidence is not None else ""
         sql = f"""
         SELECT code, trade_date, quote_time, quote_minute, latest_price,
                pre_close, open_price, high_price, low_price, volume, amount,
-               batch_id, received_at, freshness_seconds, is_stale, source
+               batch_id, received_at, freshness_seconds, is_stale, source{evidence_column}
         FROM stock_realtime_intraday
         WHERE trade_date=%s
           AND code IN ({placeholders})
@@ -606,7 +609,14 @@ class SelectionRepository:
         with self._read_connect() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(sql, params)
-                return cursor.fetchall() or []
+                rows = cursor.fetchall() or []
+                if self._replay_evidence is not None:
+                    # Keep exact inputs, not derived path summaries. Reuse this
+                    # bounded SQL only; never re-read mutable minute rows later.
+                    self._replay_evidence["minute_rows"] = [dict(row) for row in rows]
+                    for row in rows:
+                        row.pop("created_at", None)
+                return rows
 
     def load_candidate_rows(
         self,

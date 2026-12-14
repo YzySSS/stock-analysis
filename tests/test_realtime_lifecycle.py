@@ -282,32 +282,12 @@ class RealtimeWriterTests(unittest.TestCase):
                 time.sleep(0.1)
 
     def test_hot_writer_does_not_run_retention_delete(self):
-        statements = []
+        from scripts.run_realtime_snapshot_update import LOCK_NAME
+        from tests.test_selection_repository import FakeCursor
+        from tests.test_ths_moneyflow import writer_owner
 
-        class Cursor:
-            rowcount = 1
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
-
-            def executemany(self, sql, values):
-                statements.append((" ".join(sql.split()), values))
-                self.rowcount = len(values)
-
-            def execute(self, sql, params=None):
-                statements.append((" ".join(sql.split()), params))
-
-        class Connection:
-            def cursor(self):
-                return Cursor()
-
-        @contextmanager
-        def fake_mysql_conn(*_args, **_kwargs):
-            yield Connection()
-
+        cursor = FakeCursor()
+        owner = writer_owner(cursor, datetime(2026, 7, 16, 10, 0, 4), name=LOCK_NAME)
         row = RealtimeRow(
             code="sh.600000",
             source_code="600000",
@@ -330,13 +310,14 @@ class RealtimeWriterTests(unittest.TestCase):
             freshness_seconds=2,
             is_stale=0,
         )
-        with patch("scripts.run_realtime_snapshot_update.mysql_conn", fake_mysql_conn), patch(
+        with patch(
             "scripts.run_realtime_snapshot_update.ensure_intraday_hot_partition",
             return_value=["p20260716"],
         ) as ensure_partition:
-            result = save_rows([row], batch_id="realtime_snapshot_test")
+            result = save_rows([row], batch_id="realtime_snapshot_test", lock_owner=owner)
 
-        self.assertEqual(len(statements), 2)
+        self.assertEqual(len(cursor.executed_many), 2)
+        statements = cursor.executed_many + cursor.executed
         ensure_partition.assert_called_once_with("2026-07-16")
         self.assertEqual(result["created_partitions"], ["p20260716"])
         self.assertTrue(result["retention_deferred"])

@@ -295,6 +295,8 @@ class MySQLSentimentSnapshotInputRepository:
     coverage audit. No network provider is reachable from this component.
     """
 
+    capture_replay_evidence = False
+
     _DATED_DATASETS: dict[str, tuple[str, str | None]] = {
         "daily_kline": ("updated_at", "source"),
         "factor_input_daily": ("updated_at", "source"),
@@ -354,15 +356,22 @@ class MySQLSentimentSnapshotInputRepository:
                         raise ValueError("selection snapshot requires a dictionary cursor")
                     yield conn
 
+                # Optional sidecar has exactly the lifetime of this read view.
+                replay_evidence = (
+                    {} if self.capture_replay_evidence and strategy_id == "a_share_sentiment_v06" else None
+                )
+
                 def register_read_view(
                     candidates: Sequence[Mapping[str, Any]],
                 ) -> SourceDatasetBatch:
-                    return self._register_selection_read_view(conn, audit, candidates)
+                    return self._register_selection_read_view(
+                        conn, audit, candidates, replay_evidence=replay_evidence
+                    )
 
                 prepared = PreparedSentimentInputs(
                     audit=audit,
                     selection_repository=SelectionRepository(
-                        connection_factory=borrowed_connection
+                        connection_factory=borrowed_connection, replay_evidence=replay_evidence
                     ),
                     _register_read_view=register_read_view,
                     _commit=conn.commit,
@@ -1296,6 +1305,8 @@ class MySQLSentimentSnapshotInputRepository:
         conn: Any,
         audit: MaterializationInputAudit,
         candidates: Sequence[Mapping[str, Any]],
+        *,
+        replay_evidence: dict | None = None,
     ) -> SourceDatasetBatch:
         normalized_rows = [dict(item) for item in candidates]
         payload_hash = _sha256(normalized_rows)
