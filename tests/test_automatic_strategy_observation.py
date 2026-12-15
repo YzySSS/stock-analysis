@@ -214,6 +214,7 @@ class AutomaticObservationServiceTests(unittest.TestCase):
             policy,
             today=date(2026, 8, 11),
             implementation_commit="b" * 40,
+            readiness_batch_id="batch-A",
         )
 
         self.assertEqual(result["status"], "recorded")
@@ -222,6 +223,7 @@ class AutomaticObservationServiceTests(unittest.TestCase):
             baseline_strategy_id=policy.baseline_strategy_id,
             candidate_strategy_id=policy.candidate_strategy_id,
             max_picks=3,
+            readiness_batch_id="batch-A",
             observation_window=(datetime(2026, 8, 11, 9, 25), datetime(2026, 8, 11, 9, 29)),
         )
         self.assertEqual(forward.ensure_protocol.call_count, 2)
@@ -360,6 +362,75 @@ class AutomaticObservationDeploymentTests(unittest.TestCase):
 
 
 class AutomaticObservationExecutionTests(unittest.TestCase):
+    def test_opening_pair_uses_only_the_batch_that_passed_readiness(self):
+        from scripts import run_automatic_strategy_observation as runner
+        from app.stock_selection.sentiment_snapshot_materializer import (
+            SentimentSnapshotMaterializationError, SentimentSnapshotMaterializationService,
+        )
+        from tests.test_sentiment_snapshot_materializer import (
+            FakeInputRepository, FakeSelector, FakeSnapshotRepository, input_audit, source_batch,
+        )
+
+        now = datetime(2026, 12, 16, 9, 26)
+        policy = discover_automatic_observation_policies(StrategyLoader(), today=now.date())[0]
+        rows = [{"code": f"sh.{600000 + i}"} for i in range(100)]
+        for ready, visible in (("A", "A"), ("A", "B"), ("A", None), (None, "A")):
+            with self.subTest(ready=ready, visible=visible):
+                audit = input_audit(covered=100)
+                audit.decision_as_of = now
+                audit.clock_mode = "intraday"
+                audit.datasets.append(source_batch(
+                    "stock_realtime_snapshot", 6, source_time=now, received_at=now,
+                    metadata={"provider_batch_ids": visible},
+                ))
+                inputs = FakeInputRepository(audit, rows)
+                snapshots = FakeSnapshotRepository()
+                legs = []
+
+                def selector(strategy_id, overrides, repository):
+                    legs.append((strategy_id, overrides.get("decision_realtime_batch_ids")))
+                    return FakeSelector(rows, [])
+
+                campaigns, forward = MagicMock(), MagicMock()
+                campaigns.campaign_state.return_value = {}
+                campaigns.refresh_progress.return_value = _campaign(policy)
+                campaigns.quote_readiness.return_value = {"ready": True, "batch_id": ready}
+                service = AutomaticObservationCampaignService(
+                    campaign_repository=campaigns, forward_repository=forward,
+                    clock=lambda: now, strategy_service=MagicMock(),
+                    materializer=SentimentSnapshotMaterializationService(
+                        input_repository=inputs, snapshot_repository=snapshots,
+                        selector_factory=selector, local_clock_mode=lambda: "intraday",
+                    ),
+                )
+                with (
+                    patch.object(runner, "AutomaticObservationCampaignService", return_value=service),
+                    patch.object(runner, "verify_deployed_strategy_tags",
+                                 return_value={"head": "b" * 40, "policies": [policy]}),
+                    patch.object(runner, "acquire_mysql_advisory_lock", return_value=object()),
+                    patch.object(runner, "release_mysql_advisory_lock", return_value=None),
+                    patch.object(runner, "TaskRunLogger"), patch("builtins.print"),
+                    patch.object(runner, "datetime") as clock,
+                ):
+                    clock.now.return_value = now
+                    if ready == visible:
+                        self.assertEqual(runner.main(["--wait-seconds", "0"]), 0)
+                        self.assertEqual(legs, [(policy.baseline_strategy_id, ["A"]),
+                                                (policy.candidate_strategy_id, ["A"])])
+                        self.assertEqual(len(snapshots.calls), 2)
+                        forward.finalize_paired_success.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(SentimentSnapshotMaterializationError, "readiness"):
+                            runner.main(["--wait-seconds", "0"])
+                        self.assertEqual(legs, [])
+                        self.assertEqual(inputs.commit_count, 0)
+                        self.assertEqual(snapshots.calls, [])
+                        forward.ensure_protocol.assert_not_called()
+                        forward.finalize_paired_success.assert_not_called()
+                campaigns.quote_readiness.assert_called_once()
+                calls = [call[0] for call in campaigns.method_calls]
+                self.assertLess(calls.index("ensure_campaign"), calls.index("quote_readiness"))
+
     def test_completed_campaign_skips_quote_wait_in_runner(self):
         policy = _policy()
         service = MagicMock()

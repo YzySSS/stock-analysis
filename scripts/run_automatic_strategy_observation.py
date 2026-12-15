@@ -219,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         result = service.run(
             today=today,
             implementation_commit=deployment["head"],
+            readiness_batch_id=readiness.get("batch_id"),
         )
         result["call_auction_readiness"] = readiness
         logger.finish(

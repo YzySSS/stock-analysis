@@ -1722,6 +1722,7 @@ class SentimentSnapshotMaterializationService:
         candidate_strategy_id: str,
         max_picks: int | None = None,
         observation_window: tuple[datetime, datetime] | None = None,
+        readiness_batch_id: str | None = None,
     ) -> dict[str, Any]:
         """Run one enabled baseline and one shadow candidate on the same inputs.
 
@@ -1774,6 +1775,13 @@ class SentimentSnapshotMaterializationService:
                 observation_window[0] <= audit.decision_as_of < observation_window[1]
             ):
                 raise SentimentSnapshotMaterializationError('decision outside preregistered observation window')
+            # Check the latest visible batch; never fall back to an older ready batch.
+            if observation_window is not None or readiness_batch_id is not None:
+                audited_ids = self._decision_realtime_batch_ids(audit.datasets)
+                if not readiness_batch_id or audited_ids != [readiness_batch_id]:
+                    raise SentimentSnapshotMaterializationError(
+                        "call auction readiness batch missing or changed before materialization"
+                    )
             if not audit.passed:
                 prepared.commit()
                 raise SentimentSnapshotInputQualityError(audit)

@@ -382,6 +382,7 @@ class AutomaticObservationCampaignService:
         *,
         today: date,
         implementation_commit: str,
+        readiness_batch_id: str | None = None,
     ) -> dict[str, Any]:
         policies = self.policies(today=today)
         results = []
@@ -391,6 +392,7 @@ class AutomaticObservationCampaignService:
                     policy,
                     today=today,
                     implementation_commit=implementation_commit,
+                    readiness_batch_id=readiness_batch_id,
                 )
             )
         return {
@@ -418,6 +420,7 @@ class AutomaticObservationCampaignService:
         *,
         today: date,
         implementation_commit: str,
+        readiness_batch_id: str | None = None,
     ) -> dict[str, Any]:
         protocol_ids = {
             "baseline": policy.protocol_id(
@@ -459,6 +462,7 @@ class AutomaticObservationCampaignService:
             baseline_strategy_id=policy.baseline_strategy_id,
             candidate_strategy_id=policy.candidate_strategy_id,
             max_picks=policy.max_picks,
+            readiness_batch_id=readiness_batch_id,
             observation_window=(datetime.combine(today, dt_time(9, 25)),
                                 datetime.combine(today, dt_time(9, 29))),
         )
