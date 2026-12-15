@@ -62,11 +62,12 @@ class IngestionClockTests(unittest.TestCase):
             empty=False,
             to_dict=lambda _: [{"股票代码": "600000", "净额": 0, "成交额": 10}],
         )
-        with patch.object(flow, "fetch_code_frame", return_value=source), patch.object(flow, "datetime") as clock:
+        with patch.object(flow, "fetch_code_frame", return_value=source), patch.object(flow, "datetime", wraps=datetime) as clock:
             for i in (1, 2):
                 clock.now.return_value = NOW + timedelta(seconds=i)
                 rows = flow.fetch_rows(NOW)
-                flow.save_rows(rows, 1, batch_id=f"mf-{i}", lock_owner=writer_owner(cursor, clock.now.return_value))
+                flow.save_rows(rows, 1, batch_id=f"mf-{i}", lock_owner=writer_owner(
+                    cursor, clock.now.return_value, universe=["sh.600000"]))
                 self.assertEqual(rows[0].net_amount, 0)
             with self.assertRaisesRegex(ValueError, "empty"):
                 flow.save_rows([], 1, batch_id="bad")

@@ -23,6 +23,7 @@ from app.data_ingestion.newsnow_client import (  # noqa: E402
     NewsNowItem,
 )
 from app.data_ingestion.market_opinion_repository import save_sector_summaries_normalized  # noqa: E402
+from app.shared.market_clock import SHANGHAI_TZ, to_shanghai_wall_clock
 from app.data_ingestion.market_opinion_event_repository import (  # noqa: E402
     persist_market_opinion_event,
 )
@@ -176,16 +177,21 @@ def release_lock(lock_handle: MysqlLockHandle | None) -> None:
         )
 
 
+def _now() -> datetime:
+    return to_shanghai_wall_clock(datetime.now(SHANGHAI_TZ))
+
+
 def parse_datetime_arg(value: str | None) -> datetime:
-    if not value:
-        return datetime.now()
-    text = value.strip().replace("T", " ")
-    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"]:
-        try:
-            return datetime.strptime(text[: len(fmt)], fmt)
-        except Exception:
-            pass
-    raise ValueError(f"invalid datetime: {value}")
+    if value is None:
+        return _now()
+    return to_shanghai_wall_clock(datetime.fromisoformat(value.strip().replace("Z", "+00:00")))
+
+
+def _visible_second(value: datetime) -> str:
+    # The raw table uses DATETIME(0); never backdate a receipt by truncation.
+    if value.microsecond:
+        value += timedelta(seconds=1)
+    return value.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def normalize_text(value: str) -> str:
@@ -531,6 +537,7 @@ def save_raw_item(
         direction=VALUES(direction), event_type=VALUES(event_type), raw_json=VALUES(raw_json)
     """
     effective_time = item.effective_time
+    seen_at = _visible_second(item.crawl_time)
     values = (
         item.source_id,
         item.source_name,
@@ -542,10 +549,8 @@ def save_raw_item(
         item.summary,
         item.url,
         item.mobile_url,
-        effective_time.strftime("%Y-%m-%d %H:%M:%S"),
-        item.crawl_time.strftime("%Y-%m-%d %H:%M:%S"),
-        item.crawl_time.strftime("%Y-%m-%d %H:%M:%S"),
-        item.crawl_time.strftime("%Y-%m-%d %H:%M:%S"),
+        item.published_at.strftime("%Y-%m-%d %H:%M:%S") if item.published_at else None,
+        seen_at, seen_at, seen_at,
         effective_time.date().isoformat(),
         item.status,
         src_score,
@@ -647,14 +652,17 @@ def aggregate_sectors(as_of: datetime, lookback_days: int) -> list[dict[str, Any
         sm.code, sm.name, sm.industry, sm.match_score AS stock_match_score, sm.match_reason AS stock_match_reason
     FROM market_opinion_sector_match sec
     INNER JOIN market_opinion_raw r ON r.id = sec.raw_id
-    LEFT JOIN market_opinion_stock_match sm ON sm.raw_id = r.id
+    LEFT JOIN market_opinion_stock_match sm ON sm.raw_id = r.id AND sm.created_at <= %s
     WHERE COALESCE(r.published_at, r.first_seen_at, r.crawl_time) >= %s
       AND COALESCE(r.published_at, r.first_seen_at, r.crawl_time) <= %s
+      AND COALESCE(r.first_seen_at, r.crawl_time) <= %s
+      AND r.crawl_time <= %s AND r.updated_at <= %s AND sec.created_at <= %s
     ORDER BY sec.sector_type, sec.sector_name, r.impact_score DESC, usable_at DESC
     """
     with mysql_conn() as conn:
         with conn.cursor() as cursor:
-            cursor.execute(sql, (start_at.strftime("%Y-%m-%d %H:%M:%S"), as_of.strftime("%Y-%m-%d %H:%M:%S")))
+            cutoff = as_of.replace(microsecond=0)
+            cursor.execute(sql, (cutoff, start_at.replace(microsecond=0), *([cutoff] * 5)))
             rows = cursor.fetchall() or []
 
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
@@ -968,18 +976,22 @@ def main() -> None:
     parser.add_argument("--source-offset", type=int, default=0)
     parser.add_argument("--source-limit", type=int, default=0)
     parser.add_argument("--lookback-days", type=int, default=30)
-    parser.add_argument("--as-of", help="anti-lookahead cutoff datetime, default now")
+    parser.add_argument("--as-of", help="preview cutoff only (requires --dry-run); live collection cannot backfill")
     parser.add_argument("--sleep-seconds", type=float, default=1.0)
     parser.add_argument("--timeout-seconds", type=int, default=12)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
+    as_of = parse_datetime_arg(args.as_of)
+    if as_of > _now():
+        parser.error("--as-of cannot be in the future")
+    if args.as_of and not args.dry_run:
+        parser.error("--as-of requires --dry-run; live collection cannot reconstruct a past snapshot")
     lock_handle = acquire_lock()
     if lock_handle is None:
         print(json.dumps({"status": "skipped", "reason": "previous_run_still_running"}, ensure_ascii=False))
         return
 
-    as_of = parse_datetime_arg(args.as_of)
     sources = select_sources(args)
     run_id = f"market_opinion_{as_of.strftime('%Y%m%d_%H%M%S')}"
     logger = TaskRunLogger()
@@ -989,11 +1001,12 @@ def main() -> None:
         client = NewsNowClient(timeout_seconds=args.timeout_seconds)
         stock_refs, industries = load_stock_refs()
         fetched = saved = matched_stocks = matched_sectors = failed_sources = 0
-        event_evidence_rows = event_relation_rows = 0
+        event_evidence_rows = event_relation_rows = completed_visible_sources = 0
         errors: dict[str, str] = {}
         news_archive_events = []
         cutoff = as_of - timedelta(days=args.lookback_days)
         for source_id in sources:
+            before = event_evidence_rows
             try:
                 _, rows = client.fetch_source(source_id)
                 fetched += len(rows)
@@ -1008,9 +1021,9 @@ def main() -> None:
                          "published_at": item.published_at,
                          "crawl_time": item.crawl_time, "raw": item.raw}
                         for item in rows], provider="newsnow."+source_id))
-                upper_bound = as_of if args.as_of else datetime.now()
+                upper_bound = as_of if args.as_of else _now()
                 for item in rows:
-                    if item.effective_time < cutoff or item.effective_time > upper_bound:
+                    if not cutoff <= item.effective_time <= upper_bound or item.crawl_time > upper_bound:
                         continue
                     src = source_score(item)
                     imp, direction, event_type = importance_score(item.title, item.summary)
@@ -1081,12 +1094,16 @@ def main() -> None:
                     matched_sectors += len(sector_matches)
                 if args.sleep_seconds > 0:
                     time.sleep(args.sleep_seconds)
+                if event_evidence_rows > before:
+                    completed_visible_sources += 1
             except Exception as exc:
                 failed_sources += 1
                 errors[source_id] = f"{type(exc).__name__}: {str(exc)[:300]}"
-        aggregate_as_of = as_of if args.as_of else datetime.now()
+        if not args.dry_run and not completed_visible_sources:
+            raise RuntimeError("no successful visible news batch; previous summary retained")
+        aggregate_as_of = as_of if args.as_of else _now()
         summaries = aggregate_sectors(aggregate_as_of, args.lookback_days) if not args.dry_run else []
-        if not args.dry_run:
+        if not args.dry_run and summaries:
             save_sector_summaries(
                 summaries,
                 aggregate_as_of.date().isoformat(),
@@ -1108,6 +1125,8 @@ def main() -> None:
                 "sector_summary_count": len(summaries),
                 "top_sectors": summaries[:8],
                 "failed_sources": failed_sources,
+                "visible_sources": completed_visible_sources,
+                "summary_published": bool(summaries) and not args.dry_run,
                 "errors": errors,
                 "news_history_archive": {
                     "status": "skipped_dry_run" if args.dry_run else "warning" if any(e["status"] == "warning" for e in news_archive_events) else "sealed" if news_archive_events else "empty",

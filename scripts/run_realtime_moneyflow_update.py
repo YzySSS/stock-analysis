@@ -19,7 +19,9 @@ from app.data_ingestion.providers.adapters.local import FLOW as SOURCE
 from app.data_ingestion.providers.adapters.ths import check_flow_batch
 from app.data_ingestion.providers.deadline import fetch_deadline
 from app.data_ingestion.providers.paging import fetch_code_frame
-from app.data_ingestion.providers.publication import fenced_upsert, publication, require_owner
+from app.data_ingestion.providers.publication import (
+    CommitUnconfirmed, CoverageError, fenced_upsert, publication, require_owner,
+)
 from app.data_ingestion.providers.executor import failure_reason
 from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
 
@@ -80,10 +82,13 @@ def convert_rows(df, now: datetime, received_at: datetime) -> list[RealtimeMoney
     return rows
 
 
-def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id: str, lock_owner=None) -> dict:
+def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id: str, lock_owner=None,
+              standard: bool = False) -> dict:
     check_flow_batch(rows, batch_id)
     require_owner(lock_owner, LOCK_NAME)
     current_trade_date = rows[0].trade_date
+    if any(r.net_amount is None or r.amount is None or r.amount < 0 for r in rows):
+        raise ValueError("incomplete moneyflow fields; previous snapshot retained")
 
     values = [
         (
@@ -153,7 +158,10 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id
     cutoff = (date.today() - timedelta(days=max(retention_days - 1, 0))).isoformat()
     guard = dict(stamp=rows[0].quote_time, receipt=rows[0].received_at,
                  ttl=timedelta(minutes=COLLECTION_TTL_MINUTES), moneyflow=True)
-    with publication(lock_owner, LOCK_NAME, count=len(rows), batch_id=batch_id, **guard) as cursor:
+    audit = {}
+    clocks = dict.fromkeys((r.code for r in rows), datetime.fromisoformat(rows[0].quote_time))
+    with publication(lock_owner, LOCK_NAME, clocks=clocks, batch_id=batch_id, audit=audit,
+                     standard=standard, **guard) as cursor:
         cursor.executemany(snapshot_sql, values)
         snapshot_rows = cursor.rowcount
         cursor.execute("DELETE FROM stock_realtime_moneyflow_snapshot WHERE trade_date < %s", (current_trade_date,))
@@ -163,6 +171,8 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id
         cursor.execute("DELETE FROM stock_realtime_moneyflow_intraday WHERE trade_date < %s", (cutoff,))
         deleted_old_rows = cursor.rowcount
     return {
+        "publication_audit": audit,
+        "published_rows": len(rows),
         "snapshot_rows": snapshot_rows,
         "intraday_rows": intraday_rows,
         "deleted_stale_snapshot_rows": deleted_stale_snapshot_rows,
@@ -189,6 +199,7 @@ def main() -> None:
     logger = TaskRunLogger()
     started = time.time()
     audit = None
+    db_result = None
     progress = {"budget_seconds": FETCH_BUDGET_SECONDS}
     try:
         logger.start(TASK_NAME, run_id, {"retention_days": args.retention_days})
@@ -204,11 +215,13 @@ def main() -> None:
             requested_at=requested_at, received_at=received_at, storage_type=RealtimeMoneyflowRow,
             legacy_rows=None,
         )
-        db_result = save_rows(rows, retention_days=args.retention_days, batch_id=run_id, lock_owner=lock_handle)
+        db_result = save_rows(rows, retention_days=args.retention_days, batch_id=run_id, lock_owner=lock_handle,
+                              standard=mode == "standard")
         elapsed = round(time.time() - started, 2)
         payload = {
             "run_id": run_id,
             "status": "success",
+            "published": True,
             "rows": len(rows),
             "elapsed_seconds": elapsed,
             "latest_quote_time": max((row.quote_time for row in rows), default=None),
@@ -224,6 +237,11 @@ def main() -> None:
     except Exception as exc:
         payload = {"run_id": run_id, "status": "failed", "error_type": type(exc).__name__, "error": str(exc)[:500]}
         payload["transport"] = progress
+        payload["published"] = None if isinstance(exc, CommitUnconfirmed) else db_result is not None
+        if isinstance(exc, CoverageError):
+            payload["publication_audit"] = exc.audit
+        elif db_result is not None:
+            payload["publication_audit"] = db_result.get("publication_audit")
         if isinstance(exc, RejectedBatch):
             payload["source_audit"] = exc.audit
         elif audit is not None:

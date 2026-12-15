@@ -16,19 +16,11 @@ def _reference(row, code):
     return (code, row.get("raw_id"), row.get("source_id"), row.get("title"), clock(row.get("published_at")))
 
 
-def _vendor_matches(row, payload, vendor, source):
-    # NewsNow may synthesize item_id from a title, truncate IDs/URLs, or
-    # substitute the crawl time. None of these is a publication/identity proof.
-    claimed = vendor.get("pubDate") or vendor.get("date") or vendor.get("createdAt")
+def _vendor_matches(row, payload, vendor):
+    # NewsNow may synthesize item_id from a title or truncate IDs/URLs.
     original = vendor.get("id") or vendor.get("key")
     url = vendor.get("url") or None
-    if (not source or not any((source.hour, source.minute, source.second, source.microsecond))
-            or not re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?|[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}[ T]"
-                                r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})?",
-                                str(claimed))
-            or clock(provider_clock(claimed)) != source
-            or (payload.get("published_at") and clock(payload["published_at"]) != source)
-            or (not original and not url) or not str(original or url).strip()
+    if ((not original and not url) or not str(original or url).strip()
             or str(original or url) != payload.get("item_id")
             or url != payload.get("url") or str(vendor.get("title") or "").strip() != row.get("title")
             or row.get("code") is not None):
@@ -41,8 +33,20 @@ def _vendor_matches(row, payload, vendor, source):
     return row == verified
 
 
+def _published_at_matches(payload, vendor, source):
+    # The adapter's substitute crawl time is never publication proof.
+    claimed = vendor.get("pubDate") or vendor.get("date") or vendor.get("createdAt")
+    return (source and any((source.hour, source.minute, source.second, source.microsecond))
+            and re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?|[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}[ T]"
+                             r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})?",
+                             str(claimed))
+            and clock(provider_clock(claimed)) == source
+            and (not payload.get("published_at") or clock(payload["published_at"]) == source))
+
+
 def _news_index(archive, keys, decision):
     index = defaultdict(dict)
+    revisions = defaultdict(set)
     for key in sorted(set(keys)):
         bundle = archive.load("news", key)
         sealed = clock(bundle.get("sealed_at"))
@@ -57,17 +61,34 @@ def _news_index(archive, keys, decision):
             provider = payload.get("source_id")
             if (not isinstance(vendor, dict) or not provider or row.get("provider") != "newsnow." + provider
                     or row["provider"] != bundle["provider"]
-                    or row.get("publication_precision") != "timestamp"
-                    or not source or not observed or not source <= observed <= sealed
-                    or not _vendor_matches(row, payload, vendor, source)):
+                    or not observed or observed > sealed or not _vendor_matches(row, payload, vendor)):
+                continue
+            # A date-only timestamp is normalized to 23:59:59. A correction
+            # already observed that day can veto an earlier version, never
+            # establish its own intraday publication clock.
+            precision = row.get("publication_precision")
+            if source and (source.date() > observed.date() if precision == "date" else source > observed):
+                continue
+            # A correction may change the title, publication time or URL. Do
+            # not hide it by filtering on the snapshot's original fields first.
+            # Adapter rank and crawl_time may differ on every observation;
+            # compare article content and original vendor payload, not those.
+            version = (digest(vendor), row["body"], source)
+            revisions[provider, "item", payload["item_id"]].add(version)
+            revisions[provider, "article", row["article_id"]].add(version)
+            if precision != "timestamp" or not _published_at_matches(payload, vendor, source):
                 continue
             identity = (provider, row["title"], source.replace(microsecond=0),
-                        payload.get("item_id"), payload.get("url"))
-            version = (digest(vendor), row["body"], source)
+                        payload["item_id"], payload.get("url"))
             proof = (sealed, observed, key, row["version_sha256"])
             versions = index[identity]
             versions[version] = min(proof, versions.get(version, proof))
-    return index
+    ambiguous = defaultdict(set)
+    for (provider, _, _), versions in revisions.items():
+        if len(versions) > 1:
+            ambiguous[provider].update(versions)
+    return {identity: versions for identity, versions in index.items()
+            if ambiguous[identity[0]].isdisjoint(versions)}
 
 
 def _bind(news, item, rank, refs, index, as_of, decision):
@@ -121,6 +142,14 @@ def _verified_path(rows, item, decision):
                 or fresh > 180 or (number(row.get("latest_price")) or 0) <= 0):
             return False
         previous, receipt = minute, received
+    # A matching aggregate does not prove that the path terminates on
+    # the particular quote and batch that this candidate saw.
+    last = rows[-1]
+    if (last["batch_id"] != item.get("realtime_batch_id")
+            or clock(last["quote_time"]) != clock(item.get("realtime_quote_time"))
+            or clock(last["received_at"]) != clock(item.get("realtime_received_at"))
+            or number(last["latest_price"]) != number(item.get("realtime_price"))):
+        return False
     return summary == summarize_intraday_path(
         rows, decision_as_of=decision, event_available_at=summary.get("event_available_at"),
     )
@@ -145,17 +174,20 @@ def project_inputs(archive, key, *, news_archive, news_keys, expected_pit_sha256
     for row in pit.get("minute_rows", ()):
         minutes[row["code"]].append(row)
     index = _news_index(news_archive, news_keys, decision)
-    result = []
+    result, seen = [], set()
     for item in envelope["rows"]:
         if clock(item.get("decision_as_of")) != decision or "minute_rows" in item:
             raise ValueError("mismatched decision or ambiguous minute evidence")
-        code = item["code"]
+        code = item.get("code")
+        if not code or code in seen:
+            raise ValueError("missing or duplicate candidate code")
+        seen.add(code)
         projected = dict(item)
         if code in minutes and _verified_path(minutes[code], item, decision):
             projected["minute_rows"] = minutes[code]
         as_of = clock(item.get("opinion_as_of_datetime"))
         # Never let unverified pre-filled clocks bypass the reference check.
-        if any("received_at" in news or "source_time" in news
+        if any(set(news).intersection(("received_at", "source_time", "available_at", "first_seen_at"))
                for news in item.get("opinion_stock_news") or []):
             raise ValueError("ambiguous pre-filled news clocks")
         if item.get("opinion_stock_news") and as_of and as_of <= decision:

@@ -4,9 +4,12 @@
 
 ## 1. 发布边界与开关
 
+先按[12 月 15 日候选对照](ACCEPTANCE_FIXES_20261215.md)核对准备发布的完整 SHA、策略标签和研究身份。既有云侧观测不能充当新 SHA 的验收。
+
 | 控制项 | 初始值及影响 | 逐步放量 / 回退 |
 |---|---|---|
 | `PROVIDER_ROUTING` | `legacy`。实时行情与资金两个采集器可分别用 `PROVIDER_ROUTING_QUOTE`、`PROVIDER_ROUTING_MONEYFLOW` 覆盖 | 先单数据集 `shadow`：同一响应对照，旧转换写入；再 `standard`：拒绝不完整批，不拼接旧行。失败切回该数据集 `legacy`，仍保留时钟保护 |
+| `REALTIME_PAGE_RETRY_ENABLED` | false；只控制同源分页内的瞬时故障重试 | 开启后每批最多多请求一个数据页，不延长整批时限；比较传输指标与真实发布率，恶化即关 |
 | `USE_SENTIMENT_READ_MODEL` | 保留现网值；示例初装为 false，旧版本可扫描，0.6 强制快照 | 完整物化并核验后设 true。09:35 自动选股必需 true。已绑定 ID 的任务不随配置切换 |
 | `SENTIMENT_PAIR_SHARED_INPUTS` | true；双轨对照的同事务、同时间、同参数候选 SQL 一次，两次独立构建及评分 | 对照输出 `candidate_sql_reused`、查询数、峰值 RSS；false 退回两次读取。不跨事务、不缓存已打分候选，不是跨分钟增量计算 |
 | `DISPLAY_CACHE_WARMER_ENABLED` | true；首页指数由预热提供，冷读缺失时不在请求内抓取 | 关停前确认缺失提示可接受。缓存不可用时以 MySQL 为准；Redis 非必需 |
@@ -14,7 +17,7 @@
 
 - 迁移 0041 给 `stock_realtime_moneyflow_snapshot`、`stock_realtime_moneyflow_intraday` 追加可空的 `batch_id / received_at / provider_observed_at`。旧行不补造接收时刻。THS 只有采集时刻，可作诊断，不等于严格资金确认。旧版采集器与新读取代码不应混跑。
 - 实时采集仍使用原供应商。日线、日历、新闻适配器支持注入已有客户端，未替换原定时源。OpenBB 仅支持离线报价对照；DSA 与 TradingAgents 仅接受指定版本的受限脱敏格式，强制校验本地证据与哈希，作为事后补充；不直接安装、调用上游平台或触发付费任务。
-- 09:25 配对观察从 2026-12-14 使用新 epoch，旧记录不改写，缺失日期不回填。研究指纹覆盖输入、研究和回放模块；在干净、带 Git 元数据的发布目录运行，后续变动重新登记批次。09:35 自动、手动与固定实验分开。
+- 09:25 配对观察以注册表的连续观察生效日为准。本候选追加 2026-12-16 独立周期；不改写 12-14 / 12-15 或更早的登记，不回填缺失日期。在干净、带 Git 元数据的发布目录核对实现及依赖指纹。身份冲突即停。09:35 自动、手动与固定实验分开。
 
 ## 2. 先在隔离环境验证，再切云端
 
@@ -43,7 +46,7 @@
 在验收实例用临时环境变量 `STOCK_BENCH_SESSIONS` 注入 20 条不同、预签发的测试会话（一行一条，不存仓库，不输出）。先测 `--phase first`（需独立确认冷缓存），再测稳态：
 
 ```bash
-.venv/bin/python -m scripts.benchmark_read_slo --port 8000 --sessions 20 --duration-seconds 1800 --phase steady --stock-code sh.600519 --run-id EXISTING_RUN_ID
+.venv/bin/python -m scripts.benchmark_read_slo --port 8000 --sessions 20 --duration-seconds 1800 --phase steady --stock-code sh.600519 --run-id EXISTING_RUN_ID --run-scope historical
 ```
 
 仅请求本机 GET。另在受控条件并行同步及提交选股，独立统计多次提交、排队与本地执行，勿把一个任务多次轮询当多样本。按端点同时看有效率、错误率、陈旧率、有效与全量 p95。目标：存活 <50ms，就绪/系统/状态 <100ms，提交与结果/首页/跟踪热读 <200ms、冷读 <500ms，概览 <250ms、详情 <400ms，确定性计算 <10s；错误率 <0.5%，CPU p95 <75%、总内存 <3.2GB、无持续 Swap。对照内存缓存与可选 Redis（上限 192MB）；无改善退回内存，连接占用超 70% 或资源不足退单 Worker。

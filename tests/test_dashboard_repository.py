@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import inspect
+import sqlite3
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from typing import Any
 from unittest.mock import patch
 
@@ -27,7 +28,9 @@ class ScriptedCursor:
         self.executions.append((normalized, params))
         self._rows = []
         self._row = {}
-        if "r.latest_price >= ROUND" in normalized:
+        if "WITH stock_batch AS" in normalized:
+            self._row = {"trade_date": "2026-07-16", "snapshot_batch_id": "realtime_snapshot_new"}
+        elif "r.latest_price >= ROUND" in normalized:
             self._rows = [
                 {"code": "sh.600000", "name": "浦发银行", "trade_date": "2026-07-16"},
                 {"code": "sz.000001", "name": "平安银行", "trade_date": "2026-07-16"},
@@ -38,8 +41,6 @@ class ScriptedCursor:
             self._rows = []
         elif "SELECT k.trade_date AS latest_trade_date FROM daily_kline k" in normalized:
             self._row = {"latest_trade_date": "2026-07-15"}
-        elif "COUNT(*) AS total" in normalized:
-            self._row = {"total": 0, "trade_date": "2026-07-16"}
         elif "MAX(quote_time) AS latest_fund_flow_time" in normalized:
             self._row = {"latest_fund_flow_time": None, "fund_flow_rows": 0}
         elif "FROM market_context_daily" in normalized:
@@ -313,11 +314,16 @@ class DashboardRepositoryTests(unittest.TestCase):
         breadth_sql = overview_factory.executions[0][0]
         self.assertIn("INNER JOIN stock_instrument_lifecycle l", breadth_sql)
         self.assertIn("l.listing_date < r.trade_date", breadth_sql)
-        self.assertIn(
-            "r.trade_date = ( SELECT MAX(trade_date) FROM stock_realtime_snapshot )",
-            breadth_sql,
-        )
+        self.assertNotIn("MAX(trade_date) FROM stock_realtime_snapshot", breadth_sql)
         self.assertIn("COUNT(DISTINCT r.batch_id) AS snapshot_batch_count", breadth_sql)
+        self.assertNotIn("snapshot_batch_id", overview["breadth"])
+        industry_sql, industry_args = overview_factory.executions[4]
+        self.assertIn("r.trade_date = %s AND r.batch_id = %s", industry_sql)
+        self.assertIn("INNER JOIN stock_instrument_lifecycle l", industry_sql)
+        self.assertEqual(industry_args, ("2026-07-16", "realtime_snapshot_new"))
+        previous_sql, previous_args = overview_factory.executions[5]
+        self.assertIn("trade_date < %s", previous_sql)
+        self.assertEqual(previous_args, ("2026-07-16",))
 
         class RankedCursor(ScriptedCursor):
             def execute(self, sql, params=None):
@@ -340,6 +346,70 @@ class DashboardRepositoryTests(unittest.TestCase):
 
         self.assertEqual(len(themes_factory.executions), 3)
         self.assertEqual(themes, {"opinion_rows": [], "fund_rows": [], "ths_rows": []})
+
+    def test_market_breadth_uses_one_stock_batch_and_read_time_not_ingestion_freshness(self):
+        factory = ScriptedConnectionFactory()
+        DashboardRepository(connection_factory=factory).load_market_overview_inputs()
+        # Execute the actual aggregate; translate only MySQL clock/substring syntax.
+        sql = factory.executions[0][0].replace("LEFT(r.batch_id, 18)", "substr(r.batch_id, 1, 18)")
+        sql = sql.replace("DATE_SUB(NOW(6), INTERVAL 180 SECOND)", "datetime(:clock, '-180 seconds')")
+        sql = sql.replace("NOW(6)", ":clock")
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE stock_realtime_snapshot (
+                    code TEXT PRIMARY KEY, batch_id TEXT, trade_date TEXT, quote_time TEXT,
+                    received_at TEXT, updated_at TEXT, latest_price REAL, is_stale INTEGER,
+                    name TEXT, pct_chg REAL DEFAULT 1, amount REAL, pre_close REAL
+                );
+                CREATE TABLE stock_instrument_lifecycle (
+                    code TEXT PRIMARY KEY, instrument_type TEXT, listing_date TEXT, delisting_date TEXT, name TEXT
+                );
+                CREATE TABLE stock_basic (code TEXT PRIMARY KEY, name TEXT);
+            """)
+
+            def breadth(clock):
+                return dict(db.execute(sql, {"clock": clock}).fetchone())
+
+            def publish(code, batch, quote, received, price=10, stale=0, kind="stock"):
+                db.execute("INSERT INTO stock_instrument_lifecycle VALUES (?, ?, '2020-01-01', NULL, NULL)",
+                           (code, kind))
+                db.execute("""INSERT INTO stock_realtime_snapshot
+                            (code, batch_id, trade_date, quote_time, received_at, updated_at, latest_price, is_stale)
+                            VALUES (?,?,?,?,?,?,?,?)""",
+                           (code, batch, quote[:10], quote, received, received, price, stale))
+
+            now = "2026-07-16 11:00:00"
+            latest = "realtime_snapshot_new"
+            publish("sh.etf", "portfolio_etf", now, now, kind="etf")
+            self.assertIsNone(breadth(now)["trade_date"])
+            publish("sh.old", "realtime_snapshot_old", "2026-07-16 10:59:30", "2026-07-16 10:59:40")
+            publish("sh.a", latest, "2026-07-16 10:57:00", now)
+            publish("sh.b", latest, "2026-07-16 10:56:59", now)
+            publish("sh.c", latest, now, now, price=0)
+            publish("sh.d", latest, now, now, stale=1)
+            publish("sh.e", latest, now, "2026-07-16 10:59:59")
+            publish("sh.f", "realtime_snapshot_future", now, "2026-07-16 11:01:00")
+            current = breadth(now)
+            self.assertEqual(current["snapshot_batch_id"], latest)
+            self.assertEqual(current["snapshot_batch_count"], 1)
+            self.assertEqual(current["total"], 4)
+            self.assertEqual(current["expected_total"], 7)
+            self.assertEqual(current["fresh_count"], 1)
+            self.assertEqual(breadth("2026-07-16 11:00:01")["fresh_count"], 0)
+
+            close = "2026-07-16 15:00:00"
+            publish("sh.close", "realtime_snapshot_close", close, close)
+            self.assertEqual(breadth(close)["fresh_count"], 1)
+            self.assertEqual(breadth("2026-07-16 15:00:01")["fresh_count"], 0)
+            tomorrow = "2026-07-17 10:00:00"
+            publish("sh.etf2", "realtime_snapshot_etf", tomorrow, tomorrow, kind="etf")
+            db.execute("INSERT INTO stock_instrument_lifecycle VALUES ('sh.ipo','stock','2026-07-16',NULL,NULL)")
+            prior = breadth(tomorrow)
+            self.assertEqual(prior["trade_date"], "2026-07-16")
+            self.assertEqual(prior["expected_total"], 8)
+            self.assertEqual(prior["total"], 1)
+            self.assertEqual(prior["fresh_count"], 0)
 
     def test_dashboard_route_has_no_direct_sql_connection(self):
         source = inspect.getsource(dashboard)

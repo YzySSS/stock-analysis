@@ -8,6 +8,8 @@
 
 [代码与策略审查](docs/stock_analysis_review_2026-12-14.md) · [分阶段整改及验收](docs/stock_analysis_remediation_2026-12-14.md)
 
+[12 月 15 日验收问题与候选修复对照](deploy/ACCEPTANCE_FIXES_20261215.md)：先确认目标提交和冻结研究身份。本地测试不代表已部署、实盘收益或生产性能达标。
+
 **升级前看 [数据与研究链路交付、验证和回退](deploy/REFACTOR_ACCEPTANCE.md)**。需先执行增量迁移 0041，采集、API、定时物化和 Worker 同步升级。旧资金行不推测时间，缺真实源时钟时不能用于严格确认。研究对照不改历史分数、持仓或下单。
 
 股票选股仅保留 A 股舆情系列。以 [注册表](app/strategies/registry/strategies.yaml) 和运行能力接口为准。提交必须指定策略，不会自动晋级：

@@ -8,7 +8,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from app.backtest.sentiment_replay import canonical, digest
+from app.backtest.sentiment_replay import canonical, decoded, digest
 from app.shared.file_lock import lock_until_close
 
 
@@ -138,7 +138,9 @@ def archiving_materializer(*, archive: EvidenceArchive | None = None):
                     # predate the sidecar or contain a different attachment.
                     if ref["reused"]:
                         stored = archive.load("inputs", batch.payload_hash)
-                        if digest(stored.get("pit_v1")) != digest(replay_evidence):
+                        if (digest(stored.get("pit_v1")) != digest(replay_evidence)
+                                or stored.get("decision_as_of") != envelope["decision_as_of"]
+                                or digest(stored.get("source_manifest_ids")) != digest(audit.source_manifest_ids)):
                             events.append(archive_warning("pit_v1", ValueError("reused input PIT mismatch")))
                             del envelope["pit_v1"]
                     if "pit_v1" in envelope:
@@ -176,15 +178,30 @@ def seal_published_result(result: dict, *, archive=None, repository=None,
                 collect(value)
     collect(result)
     events = list(input_events)
+    receipts = {e["sha256"] for e in events if e.get("stage") == "inputs" and e.get("status") == "sealed"
+                and re.fullmatch(r"[0-9a-f]{64}", str(e.get("sha256")))
+                and re.fullmatch(r"[0-9a-f]{64}", str(e.get("pit_sha256")))}
+    matched = set()
     for snapshot_id in dict.fromkeys(snapshot_ids):
         try:
             bundle = repository.load_bundle(snapshot_id)
             validate_evidence(bundle)
+            manifest = bundle["manifest"]
+            if manifest["snapshot_id"] != snapshot_id:
+                raise ValueError("snapshot evidence identity mismatch")
             events.append({"snapshot_id": snapshot_id, "stage": "snapshot", "status": "sealed",
                            **archive.put("snapshot", bundle)})
+            # A snapshot alone does not establish that its actual read view
+            # and PIT attachment were sealed in this task.
+            metadata = decoded(manifest.get("metadata_json") or {}, dict)
+            if metadata.get("input_read_view_hash") in receipts:
+                matched.add(snapshot_id)
         except Exception as exc:
             events.append({"snapshot_id": snapshot_id, **archive_warning("snapshot", exc)})
+    if not snapshot_ids:
+        events.append(archive_warning("snapshot", ValueError("no ready snapshot to seal")))
     status = ("warning" if any(e["status"] == "warning" for e in events) else
-              "snapshot_only" if any(e["status"] == "skipped" for e in events) else "sealed")
+              "snapshot_only" if matched != set(snapshot_ids) or any(e["status"] == "skipped" for e in events)
+              else "sealed")
     return {"status": status,
             "events": events, "full_history_backtest_available": False}

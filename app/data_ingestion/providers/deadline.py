@@ -5,6 +5,10 @@ import signal
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+_deadline: ContextVar[float | None] = ContextVar("realtime_fetch_deadline", default=None)
 
 
 class RealtimeFetchTimeout(TimeoutError):
@@ -17,6 +21,12 @@ class _Expired(BaseException):
     pass
 
 
+def remaining_seconds() -> float | None:
+    """Expose the collector's one monotonic deadline to serial page requests."""
+    end = _deadline.get()
+    return None if end is None else end - time.monotonic()
+
+
 @contextmanager
 def fetch_deadline(timeout_seconds: float, source: str = "stock_zh_a_spot"):
     timeout = max(float(timeout_seconds), 0.0)
@@ -24,6 +34,18 @@ def fetch_deadline(timeout_seconds: float, source: str = "stock_zh_a_spot"):
         yield
         return
 
+    if _deadline.get() is not None:
+        raise RuntimeError("active fetch timer")
+    token = _deadline.set(time.monotonic() + timeout)
+    try:
+        with _alarm(timeout, source):
+            yield
+    finally:
+        _deadline.reset(token)
+
+
+@contextmanager
+def _alarm(timeout: float, source: str):
     timeout_message = f"{source} exceeded {timeout:g}s hard timeout"
     is_main_thread = threading.current_thread() is threading.main_thread()
     has_posix_alarm = is_main_thread and all(

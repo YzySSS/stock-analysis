@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 from app.shared.db import mysql_conn
 from app.shared.strategy_loader import StrategyLoader
 from app.shared.research_identity import implementation_identity
+from app.stock_selection.sentiment_snapshot import MIN_COVERAGE_RATIO
+from app.stock_selection.source_windows import quote_window_sql
 from app.stock_selection.forward_observation import (
     ForwardObservationRepository,
     ForwardProtocolDriftError,
@@ -288,6 +290,10 @@ class AutomaticObservationCampaignRepository:
         execution_time: str,
         minimum_coverage: float,
     ) -> dict[str, Any]:
+        # The earlier campaign's wait threshold must never bypass the current
+        # materializer's publication floor. NOW(6) is stable within a statement.
+        minimum_coverage = max(minimum_coverage, MIN_COVERAGE_RATIO)
+        window, _ = quote_window_sql(None)
         with self._connect() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
@@ -302,15 +308,15 @@ class AutomaticObservationCampaignRepository:
                     (cursor.fetchone() or {}).get("expected_entities") or 0
                 )
                 cursor.execute(
-                    """
+                    f"""
                     SELECT COUNT(DISTINCT realtime.code) AS actual_entities,
+                           MAX(realtime.batch_id) AS batch_id,
                            MAX(realtime.quote_time) AS latest_quote_time
                     FROM stock_realtime_snapshot realtime
                     INNER JOIN stock_basic sb ON sb.code=realtime.code
-                    WHERE realtime.trade_date=%s
+                    WHERE {window} AND realtime.trade_date=%s
                       AND realtime.quote_time >= %s
                       AND realtime.quote_time < %s
-                      AND COALESCE(realtime.is_stale, 0)=0
                       AND sb.instrument_type='stock'
                       AND COALESCE(sb.is_delisted, 0)=0
                     """,
@@ -325,13 +331,14 @@ class AutomaticObservationCampaignRepository:
             f"{signal_date.isoformat()}T{execution_time}"
         )
         ready = bool(
-            latest_quote_time
+            row.get('batch_id') and latest_quote_time and 0 < actual <= expected
             and latest_quote_time >= required_quote_time
             and latest_quote_time < datetime.combine(signal_date, dt_time(9, 29))
-            and coverage >= minimum_coverage
+            and actual / expected >= minimum_coverage
         )
         return {
             "ready": ready,
+            "batch_id": row.get('batch_id'),
             "signal_trade_date": signal_date.isoformat(),
             "required_quote_time": required_quote_time.isoformat(sep=" "),
             "latest_quote_time": (

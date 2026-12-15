@@ -21,7 +21,9 @@ from app.stock_selection.dataset_scope import (
 )
 from app.stock_selection.paired_candidate_rows import PairedCandidateRows
 from app.stock_selection.repository import SelectionRepository
+from app.shared.market_clock import to_shanghai_wall_clock
 from app.stock_selection.source_windows import (
+    daily_valid_sql,
     QUOTE_TTL_SECONDS,
     daily_reference_error,
     moneyflow_window_sql,
@@ -43,7 +45,7 @@ SelectorFactory = Callable[[str, Mapping[str, Any], SelectionRepository], StockS
 # Persisted in source_batch_manifest.schema_version (VARCHAR(32)). Keep this
 # identifier compact and stable so a metadata-only version string cannot abort
 # an otherwise valid candidate snapshot transaction.
-MATERIALIZER_VERSION = "sentiment-snapshot-mat-v2"
+MATERIALIZER_VERSION = "sentiment-snapshot-mat-v3"
 MATERIALIZATION_LOCK_PREFIX = "sentiment_snapshot_materialize"
 SUPPORTED_STOCK_DATASETS = {
     "daily_kline",
@@ -269,11 +271,9 @@ def _discard_connection(conn: Any) -> None:
 
 
 def _as_naive_datetime(value: Any) -> datetime:
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=None) if value.tzinfo is not None else value
-    return datetime.fromisoformat(str(value).replace("T", " ").replace("Z", "+00:00")).replace(
-        tzinfo=None
-    )
+    if not isinstance(value, datetime):
+        value = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return to_shanghai_wall_clock(value)
 
 
 def _selector_factory(
@@ -371,7 +371,8 @@ class MySQLSentimentSnapshotInputRepository:
                 prepared = PreparedSentimentInputs(
                     audit=audit,
                     selection_repository=SelectionRepository(
-                        connection_factory=borrowed_connection, replay_evidence=replay_evidence
+                        connection_factory=borrowed_connection, replay_evidence=replay_evidence,
+                        audited_trade_date=audit.reference_trade_date,
                     ),
                     _register_read_view=register_read_view,
                     _commit=conn.commit,
@@ -652,6 +653,8 @@ class MySQLSentimentSnapshotInputRepository:
             INNER JOIN stock_basic sb ON sb.code=source.code
             WHERE source.trade_date=%s
               {extra_filter}
+              AND {daily_valid_sql(dataset_name, 'source')}
+              AND source.{received_column} IS NOT NULL
               AND sb.instrument_type='stock'
               AND COALESCE(sb.is_delisted, 0)=0
               {universe_filter_sql}
@@ -1114,19 +1117,19 @@ class MySQLSentimentSnapshotInputRepository:
                     f"{alias} ON {alias}.code=sb.code"
                 )
                 params.extend(quote_params)
-            elif dataset_name == "stock_technical_feature_daily":
-                joins.append(
-                    f"LEFT JOIN (SELECT DISTINCT code FROM {dataset_name} "
-                    f"WHERE trade_date=%s AND source_trade_date=%s) {alias} "
-                    f"ON {alias}.code=sb.code"
-                )
-                params.extend([reference_trade_date, reference_trade_date])
             else:
+                clock_column, _ = self._DATED_DATASETS[dataset_name]
+                params.append(reference_trade_date)
+                source_filter = ""
+                if dataset_name == "stock_technical_feature_daily":
+                    source_filter = " AND source_trade_date=%s"
+                    params.append(reference_trade_date)
                 joins.append(
-                    f"LEFT JOIN (SELECT DISTINCT code FROM {dataset_name} WHERE trade_date=%s) "
+                    f"LEFT JOIN (SELECT DISTINCT code FROM {dataset_name} d "
+                    f"WHERE trade_date=%s{source_filter} AND {daily_valid_sql(dataset_name, 'd')} "
+                    f"AND d.{clock_column} IS NOT NULL) "
                     f"{alias} ON {alias}.code=sb.code"
                 )
-                params.append(reference_trade_date)
         condition = " AND ".join(f"{alias}.code IS NOT NULL" for alias in required_aliases)
         cursor.execute(
             f"""

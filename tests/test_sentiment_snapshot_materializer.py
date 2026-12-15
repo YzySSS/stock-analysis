@@ -23,6 +23,7 @@ from app.stock_selection.sentiment_snapshot_materializer import (
     SentimentSnapshotMaterializationError,
     SentimentSnapshotMaterializationService,
     SourceDatasetBatch,
+    _as_naive_datetime,
 )
 from app.strategies.service import StrategyService
 
@@ -31,6 +32,11 @@ DECISION = datetime(2026, 7, 21, 16, 0, 0)
 
 
 class MaterializerVersionContractTests(unittest.TestCase):
+    def test_aware_decision_is_converted_before_dropping_timezone(self):
+        local = datetime(2026, 12, 15, 9, 25, 0, 123456)
+        self.assertEqual(_as_naive_datetime("2026-12-15T01:25:00.123456Z"), local)
+        self.assertEqual(_as_naive_datetime(local), local)
+
     def test_materializer_version_fits_source_manifest_schema_version_column(self):
         self.assertLessEqual(len(MATERIALIZER_VERSION), 32)
 
@@ -987,6 +993,10 @@ class SentimentSnapshotMaterializationTests(unittest.TestCase):
             intersection_sql,
         )
         self.assertIn("source_trade_date=%s", intersection_sql)
+        self.assertIn("d.circ_mv>0", intersection_sql)
+        self.assertIn("d.turnover_rate>=0", intersection_sql)
+        self.assertIn("d.latest_close>0", intersection_sql)
+        self.assertIn("d.computed_at IS NOT NULL", intersection_sql)
         self.assertIn("SUM(CASE WHEN", intersection_sql)
 
     def test_mysql_audit_applies_required_dataset_provider_scope(self):

@@ -22,14 +22,17 @@ from app.display_cache.events import TaskRunLogger
 from app.data_ingestion.realtime_lifecycle import ensure_intraday_hot_partition
 from app.data_ingestion.providers.adapters.local import SPOT as SOURCE
 from app.data_ingestion.providers.deadline import RealtimeFetchTimeout, fetch_deadline
-from app.data_ingestion.providers.publication import fenced_upsert, publication, require_owner
+from app.data_ingestion.providers.publication import (
+    CommitUnconfirmed, CoverageError, fenced_upsert, publication, require_owner,
+)
+from app.stock_selection.source_windows import QUOTE_TTL_SECONDS
 from app.data_ingestion.providers.executor import failure_reason
 from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
 
 TASK_NAME = "stock_realtime_snapshot_update"
 LOCK_NAME = "stock_realtime_snapshot_update_lock"
 STATE_FILE = PROJECT_ROOT / "logs" / "realtime_snapshot_state.json"
-STALE_AFTER_SECONDS = 180
+STALE_AFTER_SECONDS = QUOTE_TTL_SECONDS
 
 
 @dataclass
@@ -91,7 +94,17 @@ def is_trading_time(now: datetime) -> bool:
     return (dtime(9, 15) <= t <= dtime(11, 30)) or (dtime(13, 0) <= t <= dtime(15, 5))
 
 
+def _collector_session(now: datetime):
+    # 09:25 opens the observation window. Do not let pre-auction empty
+    # quotes suppress its first run or morning failures suppress 13:00.
+    return now.date(), now.time() >= dtime(9, 25), now.time() >= dtime(13)
+
+
 def should_skip_for_degrade(now: datetime, state: dict) -> tuple[bool, str | None]:
+    previous = parse_dt(state.get("last_failed_request_at") or state.get("last_failed_at"))
+    if previous and _collector_session(previous) != _collector_session(now):
+        state.update(consecutive_failures=0, degraded_until=None)
+        return False, None
     degraded_until = parse_dt(state.get("degraded_until"))
     if degraded_until and now < degraded_until:
         return True, f"degraded until {degraded_until.isoformat(timespec='seconds')}"
@@ -239,6 +252,7 @@ def save_rows(rows: list[RealtimeRow], batch_id: str, lock_owner=None) -> dict:
     if not batch_id.strip() or len(batch_id) > 64 or len({row.code for row in rows}) != len(rows):
         raise ValueError("duplicate or invalid quote batch")
     receipt = datetime.fromisoformat(rows[0].received_at)
+    clocks = {}
     for row in rows:
         quote = datetime.fromisoformat(row.quote_time)
         # DATETIME(0) rounds fractional inputs in MySQL. The collector
@@ -250,6 +264,16 @@ def save_rows(rows: list[RealtimeRow], batch_id: str, lock_owner=None) -> dict:
                 or row.is_stale != int(row.freshness_seconds > STALE_AFTER_SECONDS)
                 or row.quote_minute != quote.strftime("%Y-%m-%d %H:%M:00")):
             raise ValueError("mixed or invalid quote clock")
+        # Keep zero turnover/volume during the auction; missing is not zero.
+        if (not row.is_stale and (row.latest_price or 0) > 0 and (row.pre_close or 0) > 0
+                and row.pct_chg is not None and row.amount is not None and row.amount >= 0
+                and row.volume is not None and row.volume >= 0
+                and (dtime(9, 15) <= quote.time() <= dtime(11, 30)
+                     or dtime(13) <= quote.time() <= dtime(15, 5))):
+            clocks[row.code] = quote
+    if not clocks:
+        raise ValueError("no usable quotes; previous snapshot retained")
+    rows = [row for row in rows if row.code in clocks]
 
     created_partitions: list[str] = []
     values = [
@@ -327,11 +351,11 @@ def save_rows(rows: list[RealtimeRow], batch_id: str, lock_owner=None) -> dict:
         snapshot=False,
     )
     latest_trade_date = max((r.trade_date for r in rows if r.trade_date), default=None)
-    latest = max((r for r in rows if not r.is_stale and (r.latest_price or 0) > 0),
-                 key=lambda r: r.quote_time)
+    latest = max(rows, key=lambda r: r.quote_time)
     guard = dict(stamp=latest.quote_time, receipt=latest.received_at,
                  ttl=timedelta(seconds=STALE_AFTER_SECONDS), moneyflow=False)
-    with publication(lock_owner, LOCK_NAME, count=len(rows), batch_id=batch_id, **guard) as cursor:
+    audit = {}
+    with publication(lock_owner, LOCK_NAME, clocks=clocks, batch_id=batch_id, audit=audit, **guard) as cursor:
         # Existing partition maintenance uses its own connection, never
         # implicit-commit DDL on the lock/transaction session.
         created_partitions.extend(ensure_intraday_hot_partition(latest_trade_date))
@@ -340,6 +364,9 @@ def save_rows(rows: list[RealtimeRow], batch_id: str, lock_owner=None) -> dict:
         cursor.executemany(intraday_sql, intraday_values)
         intraday_rows = cursor.rowcount
     return {
+        "publication_audit": audit,
+        "published_rows": len(rows),
+        "latest_quote_time": latest.quote_time,
         "snapshot_rows": snapshot_rows,
         "intraday_rows": intraday_rows,
         "deleted_old_rows": 0,
@@ -426,7 +453,8 @@ def main() -> None:
 def _collect(args, logger, run_id, now, lock_handle):
     started = time.time()
     state = {}
-    published = False
+    db_result = None
+    audit = None
     progress = {"budget_seconds": args.fetch_timeout_seconds}
     try:
         state = load_state()
@@ -461,20 +489,18 @@ def _collect(args, logger, run_id, now, lock_handle):
             legacy_rows=convert_rows(df, received_at) if mode != "standard" else None,
         )
         db_result = save_rows(rows, batch_id=run_id, lock_owner=lock_handle)
-        published = True
         elapsed = round(time.time() - started, 2)
         state = mark_success(state, datetime.now())
-        latest_quote_time = max((r.quote_time for r in rows), default=None)
         payload = {
             "run_id": run_id,
             "status": "success",
+            "published": True,
             "rows": len(rows),
             "rejected_rows": len(df) - len(rows),
             "source_audit": audit,
             "stale_rows": sum(row.is_stale for row in rows),
             "elapsed_seconds": elapsed,
             "transport": progress,
-            "latest_quote_time": latest_quote_time,
             "retention_days": args.retention_days,
             **db_result,
         }
@@ -482,12 +508,16 @@ def _collect(args, logger, run_id, now, lock_handle):
         print(json.dumps(payload, ensure_ascii=False))
     except Exception as exc:
         elapsed = round(time.time() - started, 2)
-        if not published:
+        if db_result is None:
+            state["last_failed_request_at"] = now.isoformat(timespec="seconds")
             state = mark_failure(state, datetime.now(), exc, args.failure_threshold, args.degraded_minutes)
         payload = {
             "run_id": run_id,
             "status": "failed",
-            "source_audit": exc.audit if isinstance(exc, RejectedBatch) else None,
+            "source_audit": exc.audit if isinstance(exc, RejectedBatch) else audit,
+            "publication_audit": (exc.audit if isinstance(exc, CoverageError)
+                                  else (db_result or {}).get("publication_audit")),
+            "published": None if isinstance(exc, CommitUnconfirmed) else db_result is not None,
             "elapsed_seconds": elapsed,
             "transport": progress,
             "error_type": type(exc).__name__,

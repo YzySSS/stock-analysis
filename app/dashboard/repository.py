@@ -354,6 +354,22 @@ class DashboardRepository:
         }
 
     def load_market_overview_inputs(self) -> dict[str, Any]:
+        # Rows are upserted by code. A partial publication can leave older
+        # batches on the same date, and portfolio ETFs share the table.
+        stock_rows = """
+            FROM stock_realtime_snapshot r
+            INNER JOIN stock_instrument_lifecycle l
+              ON l.code = r.code
+             AND l.instrument_type = 'stock'
+             AND l.listing_date < r.trade_date
+             AND (l.delisting_date IS NULL OR l.delisting_date >= r.trade_date)
+        """
+        visible_stock = """
+            r.quote_time <= r.received_at
+            AND r.received_at <= NOW(6) AND r.updated_at <= NOW(6)
+            AND DATE(r.quote_time) = r.trade_date
+            AND (r.code LIKE 'sh.%%' OR r.code LIKE 'sz.%%' OR r.code LIKE 'bj.%%')
+        """
         st_name_sql = "(COALESCE(r.name, sb.name, l.name) LIKE '*ST%' OR COALESCE(r.name, sb.name, l.name) LIKE 'ST%' OR COALESCE(r.name, sb.name, l.name) LIKE '退市%')"
         limit_rate_sql = f"""
             CASE
@@ -367,23 +383,34 @@ class DashboardRepository:
             with conn.cursor() as cursor:
                 cursor.execute(
                     f"""
+                    WITH stock_batch AS (
+                        SELECT r.trade_date, r.batch_id
+                        {stock_rows}
+                        WHERE LEFT(r.batch_id, 18) = 'realtime_snapshot_'
+                          AND r.trade_date <= DATE(NOW(6))
+                          AND {visible_stock}
+                        ORDER BY r.trade_date DESC, r.received_at DESC, r.batch_id DESC
+                        LIMIT 1
+                    )
                     SELECT
                         COUNT(*) AS total,
+                        (SELECT batch_id FROM stock_batch) AS snapshot_batch_id,
                         (
                             SELECT COUNT(*)
                             FROM stock_instrument_lifecycle expected
                             WHERE expected.instrument_type = 'stock'
-                              AND expected.listing_date < (
-                                  SELECT MAX(trade_date) FROM stock_realtime_snapshot
-                              )
+                              AND expected.listing_date < (SELECT trade_date FROM stock_batch)
                               AND (
                                   expected.delisting_date IS NULL
-                                  OR expected.delisting_date >= (
-                                      SELECT MAX(trade_date) FROM stock_realtime_snapshot
-                                  )
+                                  OR expected.delisting_date >= (SELECT trade_date FROM stock_batch)
                               )
                         ) AS expected_total,
-                        SUM(CASE WHEN r.is_stale = 0 THEN 1 ELSE 0 END) AS fresh_count,
+                        COUNT(CASE WHEN r.is_stale = 0 AND r.latest_price > 0
+                                    AND r.trade_date = DATE(NOW(6))
+                                    AND r.quote_time >= DATE_SUB(NOW(6), INTERVAL 180 SECOND)
+                                    AND (TIME(NOW(6)) BETWEEN '09:15:00' AND '11:30:00'
+                                         OR TIME(NOW(6)) BETWEEN '13:00:00' AND '15:00:00')
+                                   THEN 1 END) AS fresh_count,
                         COUNT(DISTINCT r.batch_id) AS snapshot_batch_count,
                         SUM(r.pct_chg > 0) AS up_count,
                         SUM(r.pct_chg < 0) AS down_count,
@@ -408,22 +435,17 @@ class DashboardRepository:
                         MIN(r.quote_time) AS earliest_quote_time,
                         MAX(r.quote_time) AS latest_quote_time,
                         MAX(r.received_at) AS latest_received_at,
-                        MAX(r.trade_date) AS trade_date
-                    FROM stock_realtime_snapshot r
-                    INNER JOIN stock_instrument_lifecycle l
-                      ON l.code = r.code
-                     AND l.instrument_type = 'stock'
-                     AND l.listing_date < r.trade_date
-                     AND (l.delisting_date IS NULL OR l.delisting_date >= r.trade_date)
+                        (SELECT trade_date FROM stock_batch) AS trade_date
+                    {stock_rows}
+                    INNER JOIN stock_batch b ON b.trade_date = r.trade_date AND b.batch_id = r.batch_id
                     LEFT JOIN stock_basic sb ON r.code = sb.code
-                    WHERE r.trade_date = (
-                            SELECT MAX(trade_date) FROM stock_realtime_snapshot
-                          )
-                      AND r.pct_chg IS NOT NULL
-                      AND (r.code LIKE 'sh.%%' OR r.code LIKE 'sz.%%' OR r.code LIKE 'bj.%%')
+                    WHERE r.pct_chg IS NOT NULL
+                      AND {visible_stock}
                     """
                 )
                 breadth = cursor.fetchone() or {}
+                current_trade_date = breadth.get("trade_date")
+                batch_id = breadth.pop("snapshot_batch_id", None)
 
                 sector_columns = """
                     sector_type, sector_name, pct_chg, inflow_amount,
@@ -484,10 +506,12 @@ class DashboardRepository:
                     SUM(CASE WHEN r.pct_chg < 0 THEN r.amount ELSE 0 END) AS down_amount,
                     SUM(r.amount) AS amount
                 """
-                industry_from = """
-                    FROM stock_realtime_snapshot r
+                industry_from = f"""
+                    {stock_rows}
                     INNER JOIN stock_basic sb ON r.code = sb.code
                     WHERE sb.instrument_type = 'stock'
+                      AND r.trade_date = %s AND r.batch_id = %s
+                      AND {visible_stock}
                       AND r.pct_chg IS NOT NULL
                       AND sb.industry IS NOT NULL
                       AND sb.industry <> ''
@@ -516,40 +540,27 @@ class DashboardRepository:
                         CASE WHEN ranking_side='strong' THEN avg_pct_chg END DESC,
                         CASE WHEN ranking_side='weak' THEN amount_weighted_pct_chg END ASC,
                         CASE WHEN ranking_side='weak' THEN avg_pct_chg END ASC
-                    """
+                    """,
+                    (current_trade_date, batch_id),
                 )
                 strong_rows, weak_rows = [], []
                 for row in cursor.fetchall() or []:
                     ranking_side = row.pop("ranking_side")
                     (strong_rows if ranking_side == "strong" else weak_rows).append(row)
 
-                current_trade_date = breadth.get("trade_date")
-                if current_trade_date:
-                    cursor.execute(
-                        """
-                        SELECT trade_date, AVG(market_strength) AS market_strength
-                        FROM market_context_daily
-                        WHERE market_strength IS NOT NULL
-                          AND index_code IN ('000300.SH', '000905.SH', '000852.SH')
-                          AND trade_date < %s
-                        GROUP BY trade_date
-                        ORDER BY trade_date DESC
-                        LIMIT 1
-                        """,
-                        (current_trade_date,),
-                    )
-                else:
-                    cursor.execute(
-                        """
-                        SELECT trade_date, AVG(market_strength) AS market_strength
-                        FROM market_context_daily
-                        WHERE market_strength IS NOT NULL
-                          AND index_code IN ('000300.SH', '000905.SH', '000852.SH')
-                        GROUP BY trade_date
-                        ORDER BY trade_date DESC
-                        LIMIT 1
-                        """
-                    )
+                cursor.execute(
+                    """
+                    SELECT trade_date, AVG(market_strength) AS market_strength
+                    FROM market_context_daily
+                    WHERE market_strength IS NOT NULL
+                      AND index_code IN ('000300.SH', '000905.SH', '000852.SH')
+                      AND trade_date < %s
+                    GROUP BY trade_date
+                    ORDER BY trade_date DESC
+                    LIMIT 1
+                    """,
+                    (current_trade_date,),
+                )
                 previous_strength_row = cursor.fetchone() or {}
 
         return {

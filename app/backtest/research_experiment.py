@@ -21,11 +21,12 @@ from app.backtest.research_ledger import FEE_MODEL, Opportunity, replay_ledger, 
 from app.research.validation import clock, number
 from app.shared.strategy_loader import StrategyLoader
 from app.strategies.active.sentiment_shadow import (
-    STRATEGY_ID, VERSION, SentimentShadow, input_blocks, price_path, trading_time,
+    STRATEGY_ID, VERSION, SentimentShadow, confirmation_time, price_path, trading_time,
 )
 
 
 PROTOCOL = "event-shadow-experiment-v1"
+METHOD = "event-shadow-pit-v2"
 GROUPS = ("11:00", "13:30", "14:30", "manual")
 CONTROLS = {"a_share_sentiment": "0.4.4", "a_share_sentiment_v05": "0.5.1",
             "a_share_sentiment_v06": "0.6.0"}
@@ -85,20 +86,13 @@ def _validate_run(run, sessions, cutoff):
 
 
 def _control_inputs(item, decision):
-    # Keep the historical scorer intact, but forbid look-ahead in a paired comparison.
-    events = []
-    for event in item.get("sentiment_v06_events") or []:
-        evidence = [e for e in event.get("evidence", []) if clock(e.get("source_time"))
-                    and clock(e.get("received_at")) and clock(e["source_time"]) <= clock(e["received_at"]) <= decision
-                    and all(clock(e.get(f)) and clock(e[f]) <= decision
-                            for f in ("first_seen_at", "available_at", "published_at") if f in e)]
-        if evidence and all(_time(event[k]) <= decision for k in ("available_at", "first_seen_at")
-                            if event.get(k)):
-            events.append(dict(event, evidence=evidence, available_evidence_count=len(evidence)))
-    visible = min((clock(e["received_at"]) for event in events for e in event["evidence"]), default=None)
+    # input_blocks already rejected incomplete/late evidence for all arms.
+    # Account for a revision becoming available after its raw evidence.
+    events = item["sentiment_v06_events"]
     relations = [r for r in item.get("sentiment_v06_relations", [])
                  if all(_time(r[k]) <= decision for k in ("valid_from", "received_at") if r.get(k))
                  and (not r.get("valid_until") or decision < _time(r["valid_until"]))]
+    visible = confirmation_time(events, relations)
     return dict(item, sentiment_v06_events=events, canonical_events=[], events=[], event_evidence=[],
                 sentiment_v06_relations=relations, event_relations=[], relations=[],
                 intraday_path=price_path(item, decision, visible))
@@ -109,8 +103,14 @@ def _compare(run, decision, scorers, shadow):
     for item in run["candidates"]:
         result = shadow.evaluate(item, decision_as_of=decision)
         diagnostics[item["signal_id"]] = result
-        if not input_blocks(item, decision):
-            inputs.append(_control_inputs(item, decision))
+        if result["common_input_eligible"]:
+            control = _control_inputs(item, decision)
+            if control["intraday_path"]["data_status"] == "complete":
+                inputs.append(control)
+            else:
+                # Older controls do not inspect path quality themselves.
+                result["common_input_eligible"] = result["eligible"] = False
+                result["reasons"].append("incomplete_confirmation_path")
     picks = {key: [] for key in ARMS}
     native = {}
     for version, scorer in scorers.items():
@@ -351,7 +351,7 @@ def _holdout_audit(spec, sessions, groups):
             block = "holdout" if day >= start else "embargo" if day >= boundary else "development"
             counts[name][block] += 1
             days[block].add(day)
-            if block == "development":
+            if block != "holdout":
                 training.update(run["shadow"])
             for sid, result in run["shadow"].items():
                 ids = {x["canonical_event_id"] for x in result["event_gate"]["event_checks"]}
@@ -431,8 +431,8 @@ def run_experiment(bundle: dict) -> dict:
                              E_exits=_paired_exits(arms["D_breadth"]["ledger"], signals, bundle["tapes"], book, cutoff),
                              common_candidate_rate_pct=_pct(sum(r["common_count"] for r in reports),
                                                             sum(r["candidate_count"] for r in reports)))
-    return dict(protocol=PROTOCOL, research_only=True, automatic_promotion=False,
-                strategy_id=STRATEGY_ID, version=VERSION, experiment_id=_digest(bundle),
+    return dict(protocol=PROTOCOL, methodology_version=METHOD, research_only=True, automatic_promotion=False,
+                strategy_id=STRATEGY_ID, version=VERSION, experiment_id=_digest([METHOD, VERSION, bundle]),
                 observed_through=cutoff.isoformat(), config_hashes={k: _digest(v.config) for k, v in scorers.items()},
                 controls="frozen_scorers_common_recall_not_native_live_runs",
                 benchmark_context=benchmarks, groups=groups,

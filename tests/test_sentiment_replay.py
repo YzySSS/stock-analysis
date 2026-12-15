@@ -267,6 +267,29 @@ class ReplayBoundaryTest(unittest.TestCase):
 
 
 class ReviewRegressionTest(unittest.TestCase):
+    def test_only_a_ready_snapshot_bound_to_a_pit_receipt_reports_sealed(self):
+        from unittest.mock import Mock
+        from app.backtest.sentiment_evidence import seal_published_result
+        bundle, _, _ = fixture()
+        bundle["manifest"]["metadata_json"] = {"input_read_view_hash": "a" * 64}
+        archive, repository = Mock(), Mock()
+        repository.load_bundle.return_value = bundle
+        archive.put.return_value = {"kind": "snapshot"}
+        ready = {"snapshot_id": "s", "snapshot_status": "ready"}
+        receipt = dict(stage="inputs", status="sealed", sha256="a" * 64, pit_sha256="b" * 64)
+
+        def seal(result, *receipts):
+            return seal_published_result(result, repository=repository, archive=archive,
+                                         input_events=receipts)["status"]
+
+        self.assertEqual(seal({}, receipt), "warning")
+        self.assertEqual(seal(dict(ready, snapshot_id="other"), receipt), "warning")
+        archive.put.assert_not_called()
+        self.assertEqual(seal(ready), "snapshot_only")
+        self.assertEqual(seal(ready, dict(receipt, sha256="c" * 64)), "snapshot_only")
+        self.assertEqual(seal(ready, dict(receipt, pit_sha256=None)), "snapshot_only")
+        self.assertEqual(seal(ready, receipt), "sealed")
+
     def test_older_frequent_versions_keep_snapshot_evidence_without_full_market_duplication(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

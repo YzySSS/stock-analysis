@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE_PATHS = ('app/shared', 'app/strategies', 'app/stock_selection',
                 'app/data_ingestion', 'app/data_quality', 'app/backtest', 'app/research',
                 'scripts/run_realtime_moneyflow_update.py', 'scripts/run_realtime_snapshot_update.py',
+                'scripts/run_market_opinion_update.py', 'scripts/refresh_sentiment_v06_postclose.py',
+                'scripts/run_automatic_strategy_observation.py', 'scripts/materialize_sentiment_candidate_snapshot.py',
                 'requirements.txt', 'requirements.lock.txt')
 
 

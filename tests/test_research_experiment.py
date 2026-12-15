@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from app.backtest.research_experiment import PROTOCOL, run_experiment
+from app.data_ingestion.providers.adapters.local import FLOW
+from app.data_ingestion.providers.contracts import fingerprint
 from app.strategies.active.sentiment_shadow import SentimentShadow
 from scripts.run_sentiment_experiment import main
 from tests.test_a_share_sentiment_v06 import direct_candidate, minute_rows
@@ -21,9 +23,10 @@ def candidate():
     event = item["sentiment_v06_events"][0]
     event["evidence"][0].update(
         original_publisher="exchange", is_primary_source=True, event_revision=1,
-        source_time=D1 + " 10:45:40", received_at=D1 + " 10:46:00")
+        source_time=D1 + " 10:45:40", first_seen_at=D1 + " 10:46:00", received_at=D1 + " 10:46:00")
     item["sentiment_v06_relations"][0].update(
-        code=CODE, event_revision=1, evidence_id=event["evidence"][0]["evidence_id"])
+        code=CODE, event_revision=1, evidence_id=event["evidence"][0]["evidence_id"],
+        valid_from=D1 + " 10:46:00")
     item.update(signal_id="s", input_set_id="set", lot=100, opinion_sector_name="robotics",
                 opinion_sector_score=95, opinion_stock_score=88, opinion_match_type="direct_news_match",
                 opinion_stock_recognition_score=90, opinion_stock_news=[
@@ -31,10 +34,13 @@ def candidate():
                          signed_score=95, source_id="exchange")],
                 close=10., amount=400000000, decision_data_version="set", freshness_status="fresh",
                 realtime_batch_id="batch-59", realtime_mf_batch_id="flow",
+                realtime_mf_source="synthetic_verified_flow",
+                realtime_mf_provider_observed_at=item["realtime_mf_quote_time"],
                 minute_rows=minute_rows([10., 10.2, 10.4]),
                 exit_plan={"stop": 10., "target": 11., "atr": .25},
                 theme_snapshot=dict(name="robotics", member_codes=[CODE, "sz.000001"], member_count=2,
-                                    universe_hash="membership", available_at=D1 + " 10:59:10", truncated=False,
+                                    universe_hash=fingerprint([CODE, "sz.000001"]),
+                                    available_at=D1 + " 10:59:10", truncated=False,
                                     quotes=[dict(code=code, batch_id="batch-59", pct_chg=change,
                                                  quote_time=D1 + " 10:59", received_at=D1 + " 10:59:05")
                                             for code, change in ((CODE, 4.), ("sz.000001", -1.))]))
@@ -92,6 +98,8 @@ class ExperimentTests(unittest.TestCase):
         before = copy.deepcopy(raw)
         result = run_experiment(raw)
         self.assertEqual(raw, before)
+        self.assertEqual(result["methodology_version"], "event-shadow-pit-v2")
+        self.assertEqual(result["version"], "0.1.1")
         self.assertEqual(result["groups"]["manual"]["run_count"], 0)
         arms = result["groups"]["11:00"]["arms"]
         self.assertTrue({"0.4.4", "0.5.1", "0.6.0"} <= arms.keys())
@@ -168,6 +176,86 @@ class ExperimentTests(unittest.TestCase):
         denied = run_experiment(raw)["groups"]["11:00"]["runs"][0]
         self.assertEqual(denied["common_count"], 0)
         self.assertFalse(any(denied["picks"].values()))
+
+    def test_common_firewall_rejects_unverifiable_money_and_late_facts(self):
+        for change in ({"realtime_mf_source": FLOW}, {"realtime_mf_provider_observed_at": None},
+                       {"realtime_mf_provider_observed_at": D1 + " 10:59:01"},
+                       {"realtime_mf_net": None}, {"realtime_mf_amount": 0},
+                       {"realtime_mf_source_unit": "万元"}, {"minute_rows": []},
+                       {"market_theme_fund_flow": {"quote_time": D1 + " 11:01",
+                                                   "received_at": D1 + " 11:01:30"}},
+                       {"event_evidence_source": "snapshot_bridge_only"}):
+            raw = experiment()
+            raw["runs"][0]["candidates"][0].update(change)
+            with self.subTest(change=change):
+                denied = run_experiment(raw)["groups"]["11:00"]["runs"][0]
+                self.assertEqual(denied["common_count"], 0)
+                self.assertFalse(any(denied["picks"].values()))
+        item = candidate()
+        item["realtime_mf_net"] = 0
+        self.assertNotIn("incomplete_moneyflow", self.evaluate(item)["reasons"])
+        for field in ("first_seen_at", "received_at", "available_at"):
+            raw = experiment()
+            raw["runs"][0]["candidates"][0]["sentiment_v06_events"][0][field] = D1 + " 11:00:00.000001"
+            with self.subTest(field=field):
+                denied = run_experiment(raw)["groups"]["11:00"]["runs"][0]
+                self.assertEqual(denied["common_count"], 0)
+                self.assertFalse(any(denied["picks"].values()))
+
+    def test_repository_clock_contract_without_relabeling_collection_as_observation(self):
+        item = candidate()
+        del item["realtime_mf_provider_observed_at"]
+        self.assertFalse(self.evaluate(item)["common_input_eligible"])
+        item["realtime_mf_collection_time"] = item["realtime_mf_quote_time"]
+        self.assertFalse(self.evaluate(item)["common_input_eligible"])
+        item["realtime_mf_collection_time"] = D1 + " 10:59:03"
+        self.assertTrue(self.evaluate(item)["common_input_eligible"])
+        item["realtime_mf_source"] = FLOW
+        self.assertFalse(self.evaluate(item)["common_input_eligible"])
+
+    def test_snapshot_upper_bound_and_partial_event_never_reach_controls(self):
+        for change in ({"received_at_source": "snapshot_upper_bound"}, {"first_seen_at": None},
+                       {"collection_channel": "newsnow"},
+                       {"available_at": D1 + " 11:00:00.000001"}):
+            raw = experiment()
+            raw["runs"][0]["candidates"][0]["sentiment_v06_events"][0]["evidence"][0].update(change)
+            self.assertEqual(run_experiment(raw)["groups"]["11:00"]["runs"][0]["common_count"], 0)
+        item = candidate()
+        del item["sentiment_v06_events"][0]["evidence"][0]["first_seen_at"]
+        self.assertFalse(self.evaluate(item)["common_input_eligible"])
+        item = candidate()
+        item["sentiment_v06_events"][0]["available_evidence_count"] = 2
+        self.assertFalse(self.evaluate(item)["common_input_eligible"])
+        item = candidate()
+        item["minute_rows"].append(item["minute_rows"][-1])
+        self.assertFalse(self.evaluate(item)["common_input_eligible"])
+
+    def test_event_response_waits_for_revision_visibility(self):
+        item = candidate()
+        item["sentiment_v06_events"][0]["available_at"] = D1 + " 10:59:30"
+        result = self.evaluate(item)
+        self.assertFalse(result["eligible"])
+        self.assertEqual(result["path"]["data_status"], "quote_mismatch_or_no_event_response")
+
+    def test_stock_link_after_last_quote_is_not_confirmed_by_earlier_prices(self):
+        raw = experiment()
+        item = raw["runs"][0]["candidates"][0]
+        item["sentiment_v06_relations"][0].update(valid_from=D1 + " 10:59:30", received_at=D1 + " 10:59:30")
+        result = self.evaluate(item)
+        self.assertFalse(result["eligible"])
+        self.assertEqual(result["first_visible_at"], D1 + "T10:59:30")
+        self.assertEqual(result["path"]["data_status"], "quote_mismatch_or_no_event_response")
+        report = run_experiment(raw)["groups"]["11:00"]["runs"][0]
+        self.assertEqual(report["common_count"], 0)
+        self.assertFalse(any(report["picks"].values()))
+
+    def test_partial_membership_or_stale_member_never_qualifies(self):
+        item = candidate()
+        item["theme_snapshot"]["universe_hash"] = "unverified"
+        self.assertIsNone(self.evaluate(item)["theme_breadth"])
+        item = candidate()
+        item["theme_snapshot"]["quotes"][1]["is_stale"] = 1
+        self.assertIsNone(self.evaluate(item)["theme_breadth"])
 
     def test_no_early_close_or_mixed_snapshot(self):
         raw = experiment()

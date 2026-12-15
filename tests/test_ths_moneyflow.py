@@ -23,11 +23,14 @@ ACTIVE = {"sz.000001": ("sz", "平安银行"), "sz.000002": ("sz", "万 科Ａ")
           "sz.002019": ("sz", "亿帆医药"), "sz.002045": ("sz", "国光电器")}
 
 
-def writer_owner(cursor, now=RECEIPT, *, name=flow.LOCK_NAME, count=1):
+def writer_owner(cursor, now=RECEIPT, *, name=flow.LOCK_NAME, count=1, universe=None):
     conn = Mock()
     conn.cursor.return_value = cursor
     conn.get_autocommit.return_value = False
-    cursor.fetchone_values.extend([(None, None, None), (21, 21, now), (count,), (21, 21, now)])
+    cursor.fetchone_values.extend([(None, None, None), (21, 21, now), (count, count), (21, 21, now)])
+    if universe is None:
+        universe = ["sz.002019" if name == flow.LOCK_NAME else "sh.600000"]
+    cursor.fetchall_values.append([(code,) for code in universe])
     return SimpleNamespace(connection_id=21, name=name, released=False, conn=conn)
 
 
@@ -312,7 +315,7 @@ class THSRoutingTests(unittest.TestCase):
         owner = writer_owner(cursor)
         fetch = Mock(return_value=(frame([raw(), raw(), raw(3999)]), RECEIPT))
         logger = Mock()
-        with patch.object(sys, "argv", ["update", "--force"]), patch.object(flow, "datetime") as clock, \
+        with patch.object(sys, "argv", ["update", "--force"]), patch.object(flow, "datetime", wraps=datetime) as clock, \
              patch.object(flow, "_fetch_frame", fetch), patch.object(flow, "routing", return_value=mode), \
              patch.object(flow, "TaskRunLogger", return_value=logger), patch.object(flow, "acquire_mysql_advisory_lock", return_value=owner), \
              patch.object(flow, "release_mysql_advisory_lock", return_value=None), patch("builtins.print"):

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time
 from typing import Any
 from urllib.parse import urljoin
 
 import requests
+
+from app.shared.market_clock import SHANGHAI_TZ, to_shanghai_wall_clock
 
 DEFAULT_NEWSNOW_BASE_URL = "https://newsnow.busiyi.world"
 
@@ -65,16 +68,8 @@ class NewsNowItem:
 
     @property
     def effective_time(self) -> datetime:
-        """Timestamp used for anti-lookahead queries.
-
-        We never allow a source-provided pubDate later than our crawl time to become
-        usable before it was actually observed by this system.
-        """
-        if not self.published_at:
-            return self.crawl_time
-        if self.published_at > self.crawl_time + timedelta(minutes=5):
-            return self.crawl_time
-        return self.published_at
+        """Keep future claims in the future for the collector's cutoff filter."""
+        return self.published_at or self.crawl_time
 
     @property
     def title_hash(self) -> str:
@@ -82,29 +77,25 @@ class NewsNowItem:
 
 
 def parse_timestamp(value: Any, crawl_time: datetime) -> datetime | None:
-    if value is None or value == "":
+    """Parse provider time, never substitute the collector's clock for it."""
+    if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-        # NewsNow/source APIs may use seconds or milliseconds.
-        if number > 10_000_000_000:
-            number = number / 1000
-        try:
-            return datetime.fromtimestamp(number)
-        except Exception:
-            return None
     text = str(value).strip()
-    if not text:
+    try:
+        if re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?(?:\.[0-9]+)?", text):
+            number = float(text)
+            seconds = number / 1000 if number > 10_000_000_000 else number
+            return to_shanghai_wall_clock(datetime.fromtimestamp(seconds, SHANGHAI_TZ))
+        if not re.fullmatch(r"[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}(?:[ T][0-9]{2}:[0-9]{2}"
+                            r"(?::[0-9]{2}(?:\.[0-9]+)?)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?", text):
+            return None
+        parsed = datetime.fromisoformat(text.replace("/", "-").replace("Z", "+00:00"))
+        if len(text) == 10:
+            # Like news_history, a date alone cannot prove morning visibility.
+            return datetime.combine(parsed.date(), time(23, 59, 59))
+        return to_shanghai_wall_clock(parsed)
+    except (ValueError, OverflowError, OSError):
         return None
-    if text.isdigit():
-        return parse_timestamp(int(text), crawl_time)
-    normalized = text.replace("T", " ").replace("Z", "").split("+")[0]
-    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d"]:
-        try:
-            return datetime.strptime(normalized[: len(fmt)], fmt)
-        except Exception:
-            pass
-    return None
 
 
 class NewsNowClient:
@@ -120,7 +111,6 @@ class NewsNowClient:
         )
 
     def fetch_source(self, source_id: str, latest: bool = True) -> tuple[str | None, list[NewsNowItem]]:
-        crawl_time = datetime.now()
         url = urljoin(f"{self.base_url}/", "api/s")
         params: dict[str, Any] = {"id": source_id}
         if latest:
@@ -128,6 +118,8 @@ class NewsNowClient:
         resp = self.session.get(url, params=params, timeout=self.timeout_seconds)
         resp.raise_for_status()
         payload = resp.json()
+        # The request start is not proof that any item was already visible.
+        crawl_time = to_shanghai_wall_clock(datetime.now(SHANGHAI_TZ))
         status = payload.get("status")
         meta = NEWSNOW_SOURCE_META.get(source_id, {})
         rows: list[NewsNowItem] = []

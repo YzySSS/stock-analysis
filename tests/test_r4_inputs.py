@@ -97,6 +97,47 @@ class R4InputsTests(unittest.TestCase):
         self.pit["news_refs"] = [dict(self.ref, stock_code="sz.000001"), dict(self.ref, item_id="8")]
         self.assertEqual(self.project(self.live())["opinion_stock_news"], [self.article])
 
+    def test_revised_publication_time_is_a_conflict_but_repeated_crawl_is_not(self):
+        original = self.live()
+        repeated = self.live(crawl_time="2026-12-14 13:03:00", rank_no=5)
+        revised = self.live(source="2026-12-14 13:00:01")
+        proof = self.project(original, repeated)["opinion_stock_news"][0]
+        self.assertEqual(proof["source_time"], SOURCE)
+        self.assertEqual(self.project(original, revised)["opinion_stock_news"], [self.article])
+
+    def test_visible_weak_clock_revision_vetoes_original_but_never_supplies_a_clock(self):
+        original = self.live()
+        for source in (None, "2026-12-14", "2026-12-14 13:00"):
+            with self.subTest(source=source):
+                revised = self.live(source=source, summary="correction", published_at=OBSERVED)
+                self.assertEqual(self.project(original, revised)["opinion_stock_news"], [self.article])
+                self.assertEqual(self.project(revised)["opinion_stock_news"], [self.article])
+
+    def test_unseen_or_future_revisions_do_not_veto_the_visible_version(self):
+        original = self.live()
+        for changes in (dict(source="2026-12-15"), dict(source="2026-12-14 13:40:00"),
+                        dict(source=None, observed="2026-12-14 13:35:00"),
+                        dict(source=None, sealed="2026-12-14 13:35:00"),
+                        dict(source=None, mode="historical_backfill")):
+            with self.subTest(changes=changes):
+                revised = self.live(summary="correction", **changes)
+                proof = self.project(original, revised)["opinion_stock_news"][0]
+                self.assertEqual(proof["news_archive_sha256"], original)
+
+    def test_weak_revision_conflict_is_local_to_its_provider(self):
+        original = self.live()
+        payload = dict(title="测试", source_id="other", url=self.ref["url"], item_id="9",
+                       raw=dict(self.vendor))
+        with patch("app.data_ingestion.news_history.local_now", return_value=SEALED):
+            key = capture_news([payload, dict(payload, raw=dict(self.vendor, pubDate=None))],
+                               provider="newsnow.other", archive=self.news, observed_at=OBSERVED)["sha256"]
+        proof = self.project(original, key)["opinion_stock_news"][0]
+        self.assertEqual(proof["news_archive_sha256"], original)
+
+    def test_do_not_attach_a_path_from_a_different_terminal_batch(self):
+        self.row["realtime_batch_id"] = "another"
+        self.assertNotIn("minute_rows", self.project())
+
     def test_effective_clock_without_raw_vendor_publication_is_not_evidence(self):
         payload = dict(title="测试", source_id="cls", item_id="9", url=self.ref["url"], published_at=SOURCE)
         with patch("app.data_ingestion.news_history.local_now", return_value=SEALED):
@@ -215,6 +256,17 @@ class R4InputsTests(unittest.TestCase):
 
     def test_reused_legacy_envelope_never_gets_a_pit_receipt(self):
         self.seal(legacy=True)
+        audit = SimpleNamespace(strategy_id="a_share_sentiment_v06", decision_as_of=DECISION, source_manifest_ids=[1])
+        service = archiving_materializer(archive=self.inputs)
+        with patch("app.stock_selection.sentiment_snapshot_materializer.MySQLSentimentSnapshotInputRepository."
+                   "_register_selection_read_view", return_value=SimpleNamespace(payload_hash=digest([self.row]))):
+            service.input_repository._register_selection_read_view(None, audit, [self.row], replay_evidence=self.pit)
+        self.assertEqual([e["status"] for e in service.evidence_archive_events], ["warning", "sealed"])
+        self.assertNotIn("pit_sha256", service.evidence_archive_events[-1])
+
+    def test_reused_pit_from_another_source_set_never_gets_a_new_receipt(self):
+        self.inputs.put("inputs", dict(rows=[self.row], decision_as_of=str(DECISION),
+                                       source_manifest_ids=[2], pit_v1=self.pit))
         audit = SimpleNamespace(strategy_id="a_share_sentiment_v06", decision_as_of=DECISION, source_manifest_ids=[1])
         service = archiving_materializer(archive=self.inputs)
         with patch("app.stock_selection.sentiment_snapshot_materializer.MySQLSentimentSnapshotInputRepository."

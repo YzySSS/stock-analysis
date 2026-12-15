@@ -55,7 +55,42 @@ class CanonicalEventContractTests(unittest.TestCase):
 
         self.assertEqual(row["source_time"], "2026-09-11 10:59:00")
         self.assertEqual(row["received_at"], "2026-09-11 11:00:00")
+        self.assertEqual(row["first_seen_at"], "2026-09-11 11:00:00")
         self.assertEqual(row["availability_status"], "available")
+
+    def test_explicit_first_seen_cannot_be_backdated_or_fabricated_from_a_receipt(self):
+        raw = evidence("甲公司公告签订10亿元订单")
+        del raw["first_seen_at"]
+        self.assertNotIn("first_seen_at", normalize_event_evidence(raw, decision_as_of=DECISION))
+        for stamp in ("2026-09-11", "not a timestamp", "2026-09-11 09:59:59"):
+            row = normalize_event_evidence(dict(raw, first_seen_at=stamp), decision_as_of=DECISION)
+            self.assertIsNone(row["first_seen_at"])
+        row = normalize_event_evidence(dict(raw, first_seen_at="2026-09-11 11:00:00.000001"),
+                                       decision_as_of=DECISION)
+        self.assertFalse(row["eligible_at_decision"])
+        self.assertEqual(row["after_decision_fields"], ["first_seen_at"])
+        self.assertEqual(row["available_at"], "2026-09-11 11:00:01")
+        self.assertEqual(aggregate_event_evidence([row])[0]["evidence"], [])
+        row = normalize_event_evidence(dict(raw, first_seen_at=raw["received_at"],
+                                            available_at="2026-09-11 11:00:01"), decision_as_of=DECISION)
+        self.assertFalse(row["eligible_at_decision"])
+        self.assertEqual(row["after_decision_fields"], ["available_at"])
+
+    def test_fixed_v06_identity_and_hashes_are_unchanged(self):
+        row = normalize_event_evidence(evidence("甲公司公告签订10亿元订单"),
+                                       stock_codes=["sh.600001"], decision_as_of=DECISION)
+        self.assertEqual(row["canonical_event_id"], "c1d9dd79a043c24cd4db471397cbb0f077d7bdc5a1a11dc9dc828d207bc49376")
+        self.assertEqual(row["revision_hash"], "7dffe7e31685fad860e81d0537edd57296761fdb718d90c9b3f0535facf1024a")
+        self.assertEqual(row["evidence_id"], "01b80a96e7029e1852dbf9d46cd38463691401b7327f404f70365dc089cf8b2b")
+        self.assertEqual(row["raw_payload_hash"], "8451e42d04f0363a8d29260203d2d13e4d01b98f09e83ba23a247a18a49302e2")
+
+    def test_newsnow_effective_time_is_not_proof_of_publication(self):
+        raw = evidence("甲公司公告签订10亿元订单")
+        raw.update(collection_channel="newsnow", published_at=None, source_time=raw["received_at"])
+        row = normalize_event_evidence(raw, decision_as_of=DECISION)
+        self.assertIsNone(row["published_at"])
+        self.assertEqual(row["source_time"], raw["received_at"])
+        self.assertEqual(row["available_at"], raw["received_at"])
 
     def test_t01_retitle_and_repeated_collection_remain_one_catalyst(self):
         first = normalize_event_evidence(

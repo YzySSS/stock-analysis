@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sqlite3
 import sys
@@ -19,7 +20,7 @@ import requests
 from pymysql.cursors import RE_INSERT_VALUES
 
 from app.data_ingestion.providers import paging
-from app.data_ingestion.providers.deadline import RealtimeFetchTimeout, fetch_deadline
+from app.data_ingestion.providers.deadline import RealtimeFetchTimeout, fetch_deadline, remaining_seconds
 from app.data_ingestion.providers.publication import check_publication
 from scripts import run_realtime_moneyflow_update as flow, run_realtime_snapshot_update as spot
 from tests.test_selection_repository import FakeCursor
@@ -154,6 +155,108 @@ class PagingTests(unittest.TestCase):
             pool.get("second")
             self.assertEqual(get.call_count, 2)
             sleep.assert_called_with(.5)
+
+    @patch.dict(os.environ, REALTIME_PAGE_RETRY_ENABLED="true")
+    def test_one_retry_across_all_pages_only_with_budget_and_no_restart(self):
+        first, second = json.dumps(self.spot[:80]), json.dumps(self.spot[80:])
+        pages = list(session("81", first, second).get.side_effect)
+        for attempt in ("success", "second_fault", "count_fault", "no_budget"):
+            progress = {}
+            http = Mock()
+            late = requests.ConnectionError(ConnectionResetError())
+            http.get.side_effect = [
+                requests.ConnectTimeout() if attempt == "count_fault" else pages[0],
+                requests.ReadTimeout(), pages[1], late if attempt == "second_fault" else pages[2],
+            ]
+            with self.subTest(attempt=attempt), fetch_deadline(0 if attempt == "no_budget" else 10):
+                if attempt == "success":
+                    self.assertEqual(len(paging.spot_frame(http, self.sdk, progress)), 81)
+                else:
+                    with self.assertRaises(requests.RequestException):
+                        paging.spot_frame(http, self.sdk, progress)
+            expected = {"count_fault": 1, "no_budget": 2}.get(attempt, 4)
+            self.assertEqual(http.get.call_count, expected)
+            if expected == 4:
+                self.assertEqual([c.kwargs["params"]["page"] for c in http.get.call_args_list[1:]], [1, 1, 2])
+                self.assertEqual(progress["retry_page"], 1)
+        self.assertIsNone(remaining_seconds())
+
+    @patch.dict(os.environ, REALTIME_PAGE_RETRY_ENABLED="true")
+    def test_flow_retry_regenerates_headers_without_reusing_other_pages(self):
+        first, last = list(session(self.first, html(2, 2, ["000001"])).get.side_effect)
+        http = Mock()
+        http.get.side_effect = [first, requests.ReadTimeout(), last]
+        headers = Mock(side_effect=[{"seq": n} for n in range(3)])
+        with fetch_deadline(10):
+            data = paging.flow_frame(http, headers)
+        self.assertEqual(len(data), 51)
+        self.assertEqual([c.kwargs["headers"]["seq"] for c in http.get.call_args_list], [0, 1, 2])
+        self.assertEqual(http.get.call_args_list[1].args, http.get.call_args_list[2].args)
+
+    def test_bad_status_schema_and_disabled_retries_are_terminal(self):
+        for switch, case in (("false", requests.Timeout()), ("true", requests.HTTPError()),
+                             ("true", requests.exceptions.SSLError()), ("true", "invalid")):
+            http = Mock()
+            http.get.side_effect = [next(session("1").get.side_effect),
+                                    next(session("[]").get.side_effect) if case == "invalid" else case]
+            with patch.dict(os.environ, REALTIME_PAGE_RETRY_ENABLED=switch), fetch_deadline(10):
+                with self.assertRaises((requests.RequestException, ValueError)):
+                    paging.spot_frame(http, self.sdk)
+            self.assertEqual(http.get.call_count, 2)
+
+    def test_budget_reserves_remaining_pages_after_throttle_and_stops_before_io(self):
+        with paging._SerialSession() as pool, patch.object(requests.Session, "get") as get, patch.object(
+                paging, "remaining_seconds", side_effect=[2.5, .5]), patch.object(paging.time, "sleep"):
+            pool.pages_after = 3
+            pool.get("first")
+            timeout = get.call_args.kwargs["timeout"]
+            self.assertEqual(timeout.total, 1.5)
+            self.assertEqual(timeout.connect_timeout, 1.5)
+            with self.assertRaisesRegex(RealtimeFetchTimeout, "remaining pages"):
+                pool.get("second")
+            get.assert_called_once()
+
+    @patch.dict(os.environ, REALTIME_PAGE_RETRY_ENABLED="true")
+    def test_serial_retry_obeys_pacing_and_consumes_one_batch_budget(self):
+        clock = [100.0]
+        starts = []
+        limits = []
+        replies = list(session("1", json.dumps(self.spot[:1])).get.side_effect)
+        progress = {}
+
+        def advance(duration):
+            clock[0] += duration
+
+        def reply(*args, **kwargs):
+            starts.append(clock[0])
+            limits.append(kwargs["timeout"].total)
+            self.assertTrue(kwargs["stream"])
+            if len(starts) == 2:
+                advance(.25)
+                raise requests.ReadTimeout("private")
+            return replies.pop(0)
+
+        with paging._SerialSession() as pool, patch.object(requests.Session, "get", side_effect=reply), (
+            patch.object(paging.time, "sleep", side_effect=advance)
+        ), patch.object(paging.time, "monotonic", side_effect=lambda: clock[0]), (
+            patch.object(paging, "remaining_seconds", side_effect=lambda: 104 - clock[0])
+        ):
+            self.assertEqual(len(paging.spot_frame(pool, self.sdk, progress)), 1)
+        self.assertEqual(starts, [100, 100.5, 101])
+        self.assertEqual(limits, [4, 3.5, 3])
+        self.assertEqual(progress["throttle_seconds"], .75)
+        self.assertEqual(progress["slowest_seconds"], .25)
+        self.assertEqual(progress["slowest_page"], 1)
+        self.assertEqual(progress["retry_count"], 1)
+        self.assertNotIn("private", str(progress))
+
+    @patch.dict(os.environ, REALTIME_PAGE_RETRY_ENABLED="true")
+    def test_no_retry_if_remaining_pages_consume_budget(self):
+        http = Mock()
+        http.get.side_effect = [next(session("81").get.side_effect), requests.ReadTimeout()]
+        with patch.object(paging, "remaining_seconds", return_value=1), self.assertRaises(requests.ReadTimeout):
+            paging.spot_frame(http, self.sdk)
+        self.assertEqual(http.get.call_count, 2)
 
     def test_fetch_error_is_redacted_no_refetch(self):
         with patch.object(flow, "fetch_code_frame", side_effect=requests.ReadTimeout("private")) as fetch:

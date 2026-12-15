@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
+from datetime import date
 from typing import Any, Callable, Sequence
 
 from app.data_ingestion.market_opinion_repository import hydrate_sector_opinion_rows
 from app.shared.db import mysql_conn, mysql_read_conn
-from app.stock_selection.source_windows import moneyflow_window_sql, quote_window_sql
+from app.stock_selection.source_windows import daily_valid_sql, moneyflow_window_sql, quote_window_sql
 
 
 ConnectionFactory = Callable[..., AbstractContextManager]
@@ -36,9 +37,11 @@ class SelectionRepository:
         connection_factory: ConnectionFactory | None = None,
         read_connection_factory: ConnectionFactory | None = None,
         replay_evidence: dict | None = None,
+        audited_trade_date: date | None = None,
     ) -> None:
         self._connection_factory = connection_factory or mysql_conn
         self._replay_evidence = replay_evidence
+        self._audited_trade_date = audited_trade_date
         # A borrowed connection (the snapshot materializer) must keep reads in
         # the caller's REPEATABLE READ transaction. Normal reads use the
         # rollback-on-exit context and never issue meaningless commits.
@@ -739,6 +742,54 @@ class SelectionRepository:
              {technical_feature_date_filter}
          )
         """
+        daily_join = f"""
+        LEFT JOIN (
+            SELECT d1.code, d1.trade_date, d1.open, d1.high, d1.low, d1.close, d1.amount
+            FROM daily_kline d1
+            INNER JOIN (
+                SELECT code, MAX(trade_date) AS max_date
+                FROM daily_kline
+                {daily_kline_latest_filter}
+                GROUP BY code
+            ) d2 ON d1.code = d2.code AND d1.trade_date = d2.max_date
+        ) dk ON sb.code = dk.code
+        """
+        factor_filter = flow_filter = chip_filter = ""
+        lifecycle_filter = name_filter = sentiment_filter = context_filter = ""
+        lifecycle_params = name_params = daily_input_params = optional_params = []
+        if self._audited_trade_date is not None:
+            # The materializer already resolved the completed session in this
+            # read view. A missing symbol is not a request for an older close.
+            reference = self._audited_trade_date
+            if (not decision_as_of or not cutoff_date or not daily_kline_operator
+                    or reference > date.fromisoformat(cutoff_date)
+                    or (daily_kline_operator == "<" and reference.isoformat() == cutoff_date)):
+                raise ValueError("audited trade date is outside the decision cutoff")
+            daily_join = f"""
+            LEFT JOIN daily_kline dk ON dk.code=sb.code AND dk.trade_date=%s
+              AND {daily_valid_sql('daily_kline', 'dk')} AND dk.updated_at<=%s
+            """
+            daily_kline_params = [reference, decision_as_of]
+            technical_feature_join = f"""
+            LEFT JOIN stock_technical_feature_daily ma ON ma.code=sb.code
+              AND ma.trade_date=dk.trade_date AND {daily_valid_sql('stock_technical_feature_daily', 'ma')}
+              AND ma.computed_at<=%s
+            """
+            technical_feature_params = [decision_as_of]
+            factor_filter = f"AND {daily_valid_sql('factor_input_daily', 'fid')} AND fid.updated_at<=%s"
+            flow_filter = f"AND {daily_valid_sql('stock_moneyflow_daily', 'mf')} AND mf.updated_at<=%s"
+            chip_filter = f"AND {daily_valid_sql('stock_chip_daily', 'chip')} AND chip.updated_at<=%s"
+            daily_input_params = [decision_as_of, decision_as_of]
+            lifecycle_filter = """AND lifecycle.source_updated_at<=%s
+                AND lifecycle.created_at<=%s AND lifecycle.updated_at<=%s"""
+            lifecycle_params = [decision_as_of] * 3
+            name_filter = """AND nh2.start_date<=%s AND (nh2.end_date IS NULL OR nh2.end_date>=%s)
+                AND nh2.source_updated_at<=%s AND nh2.created_at<=%s AND nh2.updated_at<=%s"""
+            name_params = [reference, reference, decision_as_of, decision_as_of, decision_as_of]
+            sentiment_filter = "AND s2.trade_date<=%s AND s2.updated_at<=%s"
+            context_filter = "AND trade_date=%s AND updated_at<=%s"
+            # Chip, latest visible sentiment and the three reference indices.
+            optional_params = [decision_as_of, reference, decision_as_of, reference, decision_as_of]
         sql_template = """
         SELECT
             sb.code,
@@ -852,21 +903,14 @@ class SelectionRepository:
             mcd.csi1000_pct_chg
         FROM stock_basic sb
         LEFT JOIN stock_instrument_lifecycle lifecycle ON lifecycle.code = sb.code
+          {lifecycle_filter}
         {fundamental_join_sql}
-        LEFT JOIN (
-            SELECT d1.code, d1.trade_date, d1.open, d1.high, d1.low, d1.close, d1.amount
-            FROM daily_kline d1
-            INNER JOIN (
-                SELECT code, MAX(trade_date) AS max_date
-                FROM daily_kline
-                {daily_kline_latest_filter}
-                GROUP BY code
-            ) d2 ON d1.code = d2.code AND d1.trade_date = d2.max_date
-        ) dk ON sb.code = dk.code
+        {daily_join}
         LEFT JOIN stock_name_history name_state ON name_state.id = (
             SELECT nh2.id
             FROM stock_name_history nh2
             WHERE nh2.code = sb.code
+              {name_filter}
               AND (dk.trade_date IS NULL OR nh2.start_date <= dk.trade_date)
               AND (nh2.end_date IS NULL OR dk.trade_date IS NULL OR nh2.end_date >= dk.trade_date)
             ORDER BY nh2.start_date DESC, nh2.id DESC
@@ -884,7 +928,9 @@ class SelectionRepository:
           )
         {technical_feature_join}
         LEFT JOIN factor_input_daily fid ON fid.code = sb.code AND fid.trade_date = dk.trade_date
+          {factor_filter}
         LEFT JOIN stock_moneyflow_daily mf ON mf.code = sb.code AND mf.trade_date = dk.trade_date
+          {flow_filter}
         LEFT JOIN stock_realtime_snapshot realtime ON %s = 1 AND realtime.code = sb.code
           {realtime_filter_sql}
         LEFT JOIN stock_realtime_moneyflow_snapshot realtime_mf ON %s = 1
@@ -893,11 +939,13 @@ class SelectionRepository:
         LEFT JOIN stock_popularity_snapshot pop ON %s = 1 AND pop.code = sb.code
           {popularity_filter_sql}
         LEFT JOIN stock_chip_daily chip ON chip.code = sb.code AND chip.trade_date = dk.trade_date
+          {chip_filter}
         LEFT JOIN stock_sentiment_daily ssd ON sb.code = ssd.code
           AND ssd.trade_date = (
               SELECT MAX(s2.trade_date)
               FROM stock_sentiment_daily s2
               WHERE s2.code = sb.code
+                {sentiment_filter}
                 AND (dk.trade_date IS NULL OR s2.trade_date <= dk.trade_date)
           )
         LEFT JOIN (
@@ -921,6 +969,7 @@ class SelectionRepository:
                 MAX(CASE WHEN index_code = '000852.SH' THEN index_pct_chg END) AS csi1000_pct_chg
             FROM market_context_daily
             WHERE index_code IN ('000300.SH', '000905.SH', '000852.SH')
+              {context_filter}
             GROUP BY trade_date
         ) mcd ON dk.trade_date = mcd.trade_date
         WHERE sb.is_delisted = 0
@@ -931,7 +980,14 @@ class SelectionRepository:
 
         def build_sql() -> str:
             return sql_template.format(
-                daily_kline_latest_filter=daily_kline_latest_filter,
+                daily_join=daily_join,
+                lifecycle_filter=lifecycle_filter,
+                name_filter=name_filter,
+                sentiment_filter=sentiment_filter,
+                context_filter=context_filter,
+                factor_filter=factor_filter,
+                flow_filter=flow_filter,
+                chip_filter=chip_filter,
                 fundamental_join_sql=fundamental_join_sql,
                 market_board_filter=market_board_filter,
                 technical_feature_projection=technical_feature_projection,
@@ -945,16 +1001,20 @@ class SelectionRepository:
 
         sql = build_sql()
         params = [
+            *lifecycle_params,
             *fundamental_params,
             *daily_kline_params,
+            *name_params,
             *status_params,
             *technical_feature_params,
+            *daily_input_params,
             1 if use_realtime else 0,
             *realtime_params,
             1 if use_realtime else 0,
             *realtime_moneyflow_params,
             1 if use_current_popularity else 0,
             *popularity_params,
+            *optional_params,
             instrument_type,
         ]
         if candidate_limit:

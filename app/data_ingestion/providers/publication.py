@@ -6,6 +6,9 @@ from datetime import datetime
 
 from pymysql.cursors import Cursor
 
+from .adapters.local import SPOT
+from .contracts import fingerprint
+
 
 def fenced_upsert(insert: str, columns: str, *, snapshot: bool) -> str:
     """Check both clocks on the target row, under the duplicate-key row lock.
@@ -40,8 +43,11 @@ def check_publication(cursor, owner, *, stamp, receipt, ttl, moneyflow, before, 
     """
     table = "stock_realtime_moneyflow_snapshot" if moneyflow else "stock_realtime_snapshot"
     if before:
-        cursor.execute(f"SELECT MAX(quote_time), MAX(received_at), SUM(batch_id=%s) FROM {table}",
-                       (batch_id,))
+        # Portfolio ETF refreshes share the quote table but have an independent
+        # clock and may finish during the stock collector's page traversal.
+        scope = "" if moneyflow else "WHERE source=%s OR LEFT(batch_id,18)='realtime_snapshot_'"
+        cursor.execute(f"SELECT MAX(quote_time), MAX(received_at), SUM(batch_id=%s) FROM {table} {scope}",
+                       (batch_id,) if moneyflow else (batch_id, SPOT))
         previous, last_receipt, reused = cursor.fetchone()
     # NOW() is the statement start time: sample AFTER any expensive SQL.
     cursor.execute("SELECT IS_USED_LOCK(%s), CONNECTION_ID(), NOW(6)", (owner.name,))
@@ -56,10 +62,77 @@ def check_publication(cursor, owner, *, stamp, receipt, ttl, moneyflow, before, 
     if before and (reused or (last_receipt and last_receipt >= received)
                    or (previous and (previous > requested or (moneyflow and previous == requested)))):
         raise ValueError("superseded realtime publication")
+    return now
+
+
+class CoverageError(ValueError):
+    def __init__(self, audit):
+        self.audit = audit
+        super().__init__("realtime publication coverage below 98%; previous snapshot retained")
+
+
+class CommitUnconfirmed(RuntimeError):
+    """A disconnect at COMMIT may mean the server committed without an ACK."""
+
+
+def _universe(cursor, day):
+    cursor.execute("""
+        SELECT code FROM stock_basic
+        WHERE instrument_type='stock' AND COALESCE(is_delisted, 0)=0
+          AND EXISTS (SELECT 1 FROM etf_rotation_trade_calendar
+                      WHERE exchange_code='SSE' AND source='tushare.trade_cal'
+                        AND cal_date=%s AND is_open=1)
+    """, (day,))
+    codes = frozenset(row[0] for row in cursor.fetchall())
+    if not codes:
+        raise ValueError("missing open SSE calendar day or empty active stock universe")
+    return codes
+
+
+def _coverage(universe, clocks, cutoff, *, moneyflow, standard, phase):
+    # A near-expiry quote can still become stale during the write itself.
+    current = {code for code, stamp in clocks.items() if stamp >= cutoff}
+    sh_sz = {code for code in universe if code.startswith(("sh.", "sz."))}
+
+    def stats(codes):
+        n = len(codes)
+        actual = len(current.intersection(codes))
+        return {"expected": n, "covered": actual, "missing": n - actual,
+                "coverage": actual / n if n else None, "passed": n > 0 and actual * 100 >= n * 98}
+
+    # THS is a collection-only feed. A diagnostic SH/SZ write never implies
+    # all-market coverage, nor verified provider time, even with 100% rows.
+    require_all = not moneyflow or standard
+    audit = {"phase": phase, "universe_id": fingerprint(sorted(universe)),
+             "scope": "all" if require_all else "sh_sz_diagnostic",
+             "all": stats(universe), "sh_sz": stats(sh_sz),
+             "bj": stats({code for code in universe if code.startswith("bj.")}),
+             "provider_time_verified": not moneyflow}
+    if not audit["sh_sz"]["passed"] or (require_all and not audit["all"]["passed"]):
+        raise CoverageError(audit)
+    return audit
+
+
+def _verify_writes(cursor, batch_id, day, count, moneyflow):
+    # The snapshot table is small. Probe precisely one indexed minute key per
+    # snapshot row, with a constant partition date; never scan minute history.
+    prefix = "stock_realtime_moneyflow" if moneyflow else "stock_realtime"
+    key = "uniq_realtime_moneyflow_intraday_minute" if moneyflow else "uniq_realtime_intraday_minute"
+    cursor.execute(f"""
+        SELECT COUNT(*), COUNT(m.code)
+        FROM {prefix}_snapshot s
+        LEFT JOIN {prefix}_intraday m FORCE INDEX ({key})
+          ON m.trade_date=%s AND m.code=s.code
+         AND m.quote_minute=TIMESTAMPADD(SECOND, -SECOND(s.quote_time), s.quote_time)
+         AND m.batch_id=s.batch_id AND m.received_at=s.received_at AND m.quote_time=s.quote_time
+        WHERE s.trade_date=%s AND s.batch_id=%s
+    """, (day, day, batch_id))
+    if cursor.fetchone() != (count, count):
+        raise ValueError("incomplete realtime snapshot or minute publication")
 
 
 @contextmanager
-def publication(owner, name, *, count, **guard):
+def publication(owner, name, *, clocks, audit, standard=False, **guard):
     """No second connection: disconnect before COMMIT also loses the transaction.
     GET_LOCK survives COMMIT. The outer lock context releases it only afterwards.
     """
@@ -69,14 +142,19 @@ def publication(owner, name, *, count, **guard):
         if conn.get_autocommit():
             raise RuntimeError("realtime publication requires a transaction")
         with conn.cursor(Cursor) as cursor:
-            check_publication(cursor, owner, before=True, **guard)
+            now = check_publication(cursor, owner, before=True, **guard)
+            universe = _universe(cursor, now.date())
+            _coverage(universe, clocks, now - guard["ttl"], moneyflow=guard["moneyflow"],
+                      standard=standard, phase="before_write")
             yield cursor
-            table = "stock_realtime_moneyflow_snapshot" if guard["moneyflow"] else "stock_realtime_snapshot"
-            cursor.execute(f"SELECT COUNT(*) FROM {table} WHERE batch_id=%s", (guard["batch_id"],))
-            if cursor.fetchone()[0] != count:
-                raise ValueError("incomplete realtime snapshot publication")
-            check_publication(cursor, owner, before=False, **guard)
-        conn.commit()
+            _verify_writes(cursor, guard["batch_id"], now.date(), len(clocks), guard["moneyflow"])
+            now = check_publication(cursor, owner, before=False, **guard)
+            audit.update(_coverage(universe, clocks, now - guard["ttl"], moneyflow=guard["moneyflow"],
+                                   standard=standard, phase="before_commit"))
+        try:
+            conn.commit()
+        except Exception as exc:
+            raise CommitUnconfirmed("realtime commit unconfirmed; reconcile batch ID before retry") from exc
     except BaseException:
         try:
             conn.rollback()

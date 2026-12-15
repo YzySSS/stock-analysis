@@ -14,6 +14,20 @@ QUOTE_TTL_SECONDS = 180
 COLLECTION_TTL_MINUTES = 20
 
 
+def daily_valid_sql(dataset: str, alias: str) -> str:
+    """One definition of a usable daily row for publication, audit and selection."""
+    if not alias.isidentifier():
+        raise ValueError("invalid daily dataset alias")
+    condition = {
+        "daily_kline": "{a}.open>0 AND {a}.close>0",
+        "factor_input_daily": "{a}.turnover_rate>=0 AND {a}.total_mv>0 AND {a}.circ_mv>0",
+        "stock_moneyflow_daily": "{a}.net_mf_amount IS NOT NULL",
+        "stock_chip_daily": "{a}.cost_50pct>0 AND {a}.weight_avg>0 AND {a}.winner_rate BETWEEN 0 AND 100",
+        "stock_technical_feature_daily": "{a}.latest_close>0 AND {a}.source_trade_date={a}.trade_date",
+    }[dataset]
+    return condition.format(a=alias)
+
+
 def _batch_as_of(
     decision_as_of: datetime | str | None,
     *,

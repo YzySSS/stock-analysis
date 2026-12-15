@@ -1,15 +1,23 @@
 """Serial, same-provider transports for the installed AkShare feed contracts.
 
 Keep a single connection pool per batch. No global SDK/requests patches,
-pagination retries, redirects, cross-provider fallback or cross-batch cache.
+redirects, cross-provider fallback or cross-batch cache.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 
 import requests
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
+from urllib3.util import Timeout
+
+from .deadline import RealtimeFetchTimeout, remaining_seconds
+
+
+_INTERVAL = 0.5
 
 
 class _SerialSession(requests.Session):
@@ -18,19 +26,84 @@ class _SerialSession(requests.Session):
     def __init__(self):
         super().__init__()
         self._next = 0.0
+        self.pages_after = 0
+        self.waited = 0.0
 
     def get(self, *args, **kwargs):
-        time.sleep(max(0.0, self._next - time.monotonic()))
-        self._next = time.monotonic() + 0.5
+        wait = max(0.0, self._next - time.monotonic())
+        if wait:
+            started = time.monotonic()
+            try:
+                time.sleep(wait)
+            finally:
+                self.waited += time.monotonic() - started
+        left = remaining_seconds()
+        if left is not None:
+            if left <= self.pages_after * _INTERVAL:
+                raise RealtimeFetchTimeout("insufficient batch budget for remaining pages")
+            # The first interval overlaps this response. Keep the minimum
+            # start-to-start spacing for all subsequent requests in reserve.
+            budget = left - max(0, self.pages_after - 1) * _INTERVAL
+            if budget < 8:
+                kwargs["timeout"] = Timeout(total=budget, connect=3, read=5)
+        self._next = time.monotonic() + _INTERVAL
         return super().get(*args, **kwargs)
 
 
 def _get(session, url, **kwargs):
-    with session.get(url, timeout=(3, 5), allow_redirects=False, **kwargs) as response:
+    # Inspect the status before reading the body: a truncated rate-limit
+    # response must not be mistaken for a retryable transfer interruption.
+    with session.get(url, timeout=(3, 5), stream=True, allow_redirects=False, **kwargs) as response:
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError("unexpected page status")
         return response.text
+
+
+def _transient(error):
+    # requests wraps socket read timeouts as ConnectionError while streaming.
+    if isinstance(error, (requests.Timeout, requests.exceptions.ChunkedEncodingError)):
+        return True
+    return (type(error) is requests.ConnectionError and bool(error.args)
+            and isinstance(error.args[0], (ReadTimeoutError, ProtocolError, ConnectionResetError)))
+
+
+class _Pages:
+    """Never restart a scan. One optional retry across all data pages, not per page."""
+
+    def __init__(self, session, progress):
+        self.session = session
+        self.progress = progress
+        self.retry = os.getenv("REALTIME_PAGE_RETRY_ENABLED", "false").lower() in {"true", "1", "yes"}
+        self.retries = 0
+
+    def get(self, url, page, pages=None, *, headers=None, **kwargs):
+        serial = isinstance(self.session, _SerialSession)
+        if serial:
+            self.session.pages_after = (pages - page) if pages else 0
+        while True:
+            if headers:
+                kwargs["headers"] = headers()
+            started = time.monotonic()
+            previous_wait = self.session.waited if serial else 0
+            try:
+                return _get(self.session, url, **kwargs)
+            except requests.RequestException as exc:
+                # Count requests follow the CLI's connection-refusal policy.
+                # Do not retry HTTP statuses, invalid data, or unbounded scans.
+                left = remaining_seconds()
+                if (not page or not self.retry or self.retries or not _transient(exc)
+                        or left is None or left <= ((pages or page) - page + 1) * _INTERVAL):
+                    raise
+                self.retries += 1
+                if self.progress is not None:
+                    self.progress.update(retry_page=page, retry_type=type(exc).__name__)
+            finally:
+                if serial and self.progress is not None:
+                    elapsed = time.monotonic() - started - (self.session.waited - previous_wait)
+                    self.progress.update(retry_count=self.retries, throttle_seconds=round(self.session.waited, 3))
+                    if elapsed > self.progress.get("slowest_seconds", 0):
+                        self.progress.update(slowest_seconds=round(elapsed, 3), slowest_page=page)
 
 
 _SPOT = {
@@ -59,7 +132,8 @@ def spot_frame(session, sdk, progress=None):
 
     if progress is not None:
         progress.update(order="symbol_asc", stage="count")
-    raw = _get(session, sdk.zh_sina_a_stock_count_url).strip()
+    transport = _Pages(session, progress)
+    raw = transport.get(sdk.zh_sina_a_stock_count_url, 0).strip()
     if not re.fullmatch(r'(?:[0-9]{1,5}|"[0-9]{1,5}")', raw):
         raise ValueError("invalid spot page count")
     total = int(raw.strip('"'))
@@ -69,9 +143,12 @@ def spot_frame(session, sdk, progress=None):
     records = []
     previous = None
     for offset in range(0, total, 80):
+        number = offset // 80 + 1
+        pages = (total + 79) // 80
         if progress is not None:
-            progress.update(stage="request", page=offset // 80 + 1, pages=(total + 79) // 80)
-        text = _get(session, sdk.zh_sina_a_stock_url, params=dict(params, page=offset // 80 + 1))
+            progress.update(stage="request", page=number, pages=pages)
+        text = transport.get(sdk.zh_sina_a_stock_url, number, pages,
+                             params=dict(params, page=number))
         if progress is not None:
             progress.update(stage="decode")
         try:
@@ -141,12 +218,13 @@ def flow_frame(session, headers, progress=None):
     import pandas as pd
 
     records = []
+    transport = _Pages(session, progress)
     pages = previous = None
     page = 1
     while pages is None or page <= pages:
         if progress is not None:
             progress.update(order="code_desc", stage="request", page=page)
-        text = _get(session, _FLOW_URL.format(page), headers=headers())
+        text = transport.get(_FLOW_URL.format(page), page, pages, headers=headers)
         if progress is not None:
             progress.update(stage="decode")
         pages, rows = flow_page(text, page, pages)

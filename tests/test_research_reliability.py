@@ -55,6 +55,21 @@ class ClockTests(unittest.TestCase):
         self.assertIn('realtime.quote_time < %s', query)
         self.assertEqual(params[-1], '2026-11-13 09:29:00')
 
+    def test_opening_wait_requires_one_current_batch_at_publication_floor(self):
+        from app.stock_selection.source_windows import quote_window_sql
+        for count, batch, ready in ((97, "current", False), (98, None, False),
+                                    (98, "current", True), (101, "current", False)):
+            with self.subTest(count=count, batch=batch):
+                conn, cursor = connection_with_results([])
+                cursor.fetchone.side_effect = [{"expected_entities": 100}, {
+                    "actual_entities": count, "latest_quote_time": datetime(2026, 12, 16, 9, 26),
+                    "batch_id": batch}]
+                result = AutomaticObservationCampaignRepository(connection_factory=lambda **kw: conn).quote_readiness(
+                    signal_date=date(2026, 12, 16), execution_time="09:25:00", minimum_coverage=.9)
+                self.assertEqual(result["ready"], ready)
+                self.assertEqual(result["minimum_coverage"], .98)
+                self.assertIn(quote_window_sql(None)[0], cursor.execute.call_args.args[0])
+
     def test_continuous_campaign_has_new_identity_not_old_thirty_day_experiment(self):
         before = discover_automatic_observation_policies(StrategyLoader(), today=date(2026, 11, 12))[0]
         after = discover_automatic_observation_policies(StrategyLoader(), today=date(2026, 11, 13))[0]
@@ -197,6 +212,26 @@ class EvaluationContractTests(unittest.TestCase):
         baseline = result['cohorts'][0]['roles']['baseline']
         self.assertEqual(baseline['missed_dates'], [str(day)])
         self.assertEqual(baseline['empty_days'], 0)
+
+    def test_revision_end_excludes_late_observations_and_reports_each_missing_epoch(self):
+        days = [date(2026, 12, n) for n in (14, 15, 16)]
+        policies = [discover_automatic_observation_policies(StrategyLoader(), today=d)[0] for d in days]
+        old = {'campaign_id': policies[0].campaign_id, 'started_on': days[0], 'completed_on': None,
+               'metadata_json': {'clock_contract': 'opening_window_v2'},
+               'protocol_ids_json': {'baseline': 'b', 'candidate': 'c'}}
+        late = dict(protocol_id='b', signal_trade_date=days[1], status='success', result_count=1)
+        failed = dict(late, signal_trade_date=days[0], status='failed')
+        conn, cursor = connection_with_results([
+            [old], [{'cal_date': d, 'is_open': 1} for d in days], [late, failed],
+            [dict(row, code='sh.600000') for row in (late, failed)], [], [], [], []])
+        reports = build_periodic_review(start=days[0], end=days[-1], connection_factory=lambda: conn)['cohorts']
+        self.assertEqual([r['campaign_id'] for r in reports], [p.campaign_id for p in policies])
+        for report, day in zip(reports, days):
+            baseline = report['roles']['baseline']
+            self.assertEqual(baseline['missed_dates'], [str(day)])
+            self.assertEqual(baseline['stock_day_samples'], 0)
+            self.assertEqual(baseline['expected_days'], 1)
+        self.assertEqual(cursor.execute.call_args_list[2].args[1], (policies[0].campaign_id, days[0], days[0]))
 
 
 if __name__ == '__main__':

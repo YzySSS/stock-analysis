@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from math import isfinite
 import sys
 from datetime import date, datetime, time
 from pathlib import Path
@@ -18,9 +19,24 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from app.shared.db import mysql_read_conn
 from app.shared.file_lock import lock_until_close
+from app.stock_selection.source_windows import daily_valid_sql
+
+
+class PostcloseDependencyError(ValueError):
+    def __init__(self, message, *, day, dependency, coverage):
+        super().__init__(message)
+        self.evidence = {'trade_date': str(day), 'failed_dependency': dependency,
+                         'coverage': coverage, 'snapshot_published': False}
 
 
 class DailyDependencyRepository:
+    def active_codes(self) -> set[str]:
+        with mysql_read_conn() as conn, conn.cursor() as cursor:
+            cursor.execute("""SELECT code FROM stock_basic
+                WHERE instrument_type='stock' AND COALESCE(is_delisted,0)=0
+                  AND (code LIKE 'sh.%' OR code LIKE 'sz.%')""")
+            return {r['code'] for r in cursor.fetchall()}
+
     def calendar_day(self, day: date) -> dict:
         with mysql_read_conn() as conn:
             with conn.cursor() as cursor:
@@ -34,26 +50,26 @@ class DailyDependencyRepository:
         # Negative and zero net flow are valid; missing net flow is not zero.
         with mysql_read_conn() as conn:
             with conn.cursor() as cursor:
-                cursor.execute("""SELECT COUNT(*) AS expected_rows,
-                    COALESCE(SUM(k.open>0 AND k.close>0),0) AS daily_rows,
-                    COALESCE(SUM(f.turnover_rate IS NOT NULL AND f.total_mv>0),0) AS factor_rows,
-                    COALESCE(SUM(t.latest_close>0),0) AS technical_rows,
-                    COALESCE(SUM(k.code IS NOT NULL AND k.open>0 AND k.close>0
-                        AND f.turnover_rate IS NOT NULL AND f.total_mv>0
-                        AND t.latest_close>0
-                        AND m.net_mf_amount IS NOT NULL
-                        AND c.cost_50pct>0 AND c.weight_avg>0
-                        AND c.winner_rate BETWEEN 0 AND 100),0) AS covered_rows
+                checks = {
+                    'daily': daily_valid_sql('daily_kline', 'k'),
+                    'factor': daily_valid_sql('factor_input_daily', 'f'),
+                    'technical': daily_valid_sql('stock_technical_feature_daily', 't'),
+                    'moneyflow': daily_valid_sql('stock_moneyflow_daily', 'm'),
+                    'chip': daily_valid_sql('stock_chip_daily', 'c'),
+                }
+                counts = ', '.join(f'COALESCE(SUM({test}),0) AS {name}_rows'
+                                   for name, test in checks.items())
+                cursor.execute(f"""SELECT COUNT(*) AS expected_rows, {counts},
+                    COALESCE(SUM({' AND '.join(checks.values())}),0) AS covered_rows
                     FROM stock_basic b
                     LEFT JOIN daily_kline k ON k.code=b.code AND k.trade_date=%s
                     LEFT JOIN factor_input_daily f ON f.code=b.code AND f.trade_date=%s
                     LEFT JOIN stock_technical_feature_daily t ON t.code=b.code AND t.trade_date=%s
-                        AND t.source_trade_date=t.trade_date
                     LEFT JOIN stock_moneyflow_daily m ON m.code=b.code AND m.trade_date=%s
                     LEFT JOIN stock_chip_daily c ON c.code=b.code AND c.trade_date=%s
                     WHERE b.instrument_type='stock' AND COALESCE(b.is_delisted,0)=0
                       AND (b.code LIKE 'sh.%%' OR b.code LIKE 'sz.%%')""", (day,) * 5)
-                return dict(cursor.fetchone() or {})
+                return {name: int(value) for name, value in (cursor.fetchone() or {}).items()}
 
 
 def _repair_inputs(repo, day: date) -> dict:
@@ -82,7 +98,8 @@ def _repair_inputs(repo, day: date) -> dict:
         # A partial daily_basic response must not overwrite a better partition.
         stocks = sync.fetch_stock_codes()
         target_codes = {code.split('.')[-1] for code in stocks if code.startswith(('sh.', 'sz.'))}
-        valid = sum(row.get('turnover_rate') is not None and (row.get('total_mv') or 0) > 0
+        valid = sum(row.get('turnover_rate') is not None and row['turnover_rate'] >= 0
+                    and (row.get('total_mv') or 0) > 0 and (row.get('circ_mv') or 0) > 0
                     for code, row in basic.items() if code in target_codes)
         if valid * 100 < expected * 98:
             raise ValueError('target-day daily_basic coverage below 98%; not writing factors')
@@ -98,6 +115,56 @@ def _repair_inputs(repo, day: date) -> dict:
         if missing('technical'):
             raise ValueError('target-day technical coverage below 98% after repair')
     return repaired
+
+
+def _sync_pair(repo, day: date, moneyflow_factory, chip_factory) -> dict:
+    """Check this response pair before either save; old target-day rows are not evidence."""
+    universe = repo.active_codes()
+    common = set(universe)
+    counts = {'expected_rows': len(universe)}
+    staged = {}
+
+    def reject(name, reason):
+        raise PostcloseDependencyError(f'{name}: {reason}; snapshot not published',
+                                       day=day, dependency=name, coverage=counts)
+
+    if not universe:
+        reject('stock_basic', 'empty universe')
+    for name, factory in [('moneyflow', moneyflow_factory), ('chip', chip_factory)]:
+        sync = factory()
+        records = sync.fetch_for_trade_date(str(day))
+        if not records:
+            counts[name + '_rows'] = 0
+            reject(name, 'target day returned no data')
+        seen = set()
+        valid = []
+        for row in records:
+            if row.trade_date != str(day) or row.code in seen:
+                reject(name, 'wrong date or duplicate code')
+            seen.add(row.code)
+            if name == 'moneyflow':
+                usable = row.net_mf_amount is not None and isfinite(row.net_mf_amount)
+            else:
+                usable = (all(v is not None and isfinite(v)
+                              for v in (row.cost_50pct, row.weight_avg, row.winner_rate))
+                          and row.cost_50pct > 0 and row.weight_avg > 0 and 0 <= row.winner_rate <= 100)
+            if usable:
+                valid.append(row)
+        codes = {row.code for row in valid} & universe
+        counts[name + '_rows'] = len(codes)
+        common.intersection_update(codes)
+        counts['pair_rows'] = len(common)
+        if len(common) * 100 < len(universe) * 98:
+            reject(name, 'current response common coverage below 98%')
+        staged[name] = sync, valid
+    result = {}
+    for name, (sync, records) in staged.items():
+        saved = sync.save_records(records)
+        if saved != len(records):
+            reject(name, 'incomplete write')
+        result[name] = {'trade_dates': 1, 'processed_days': 1, 'rows_synced': saved,
+                        'valid_universe_rows': counts[name + '_rows'], 'pair_rows': len(common)}
+    return result
 
 
 def refresh_postclose(*, now: datetime | None = None, dry_run: bool = False,
@@ -132,17 +199,14 @@ def refresh_postclose(*, now: datetime | None = None, dry_run: bool = False,
         from app.backtest.sentiment_evidence import archiving_materializer
         materializer_factory = archiving_materializer
     dependencies = _repair_inputs(repo, day) if repair_inputs else {}
-    for name, factory in [('moneyflow', moneyflow_factory), ('chip', chip_factory)]:
-        result = factory().run(str(day), str(day), pause_seconds=0)
-        dependencies[name] = result
-        if (result.get('trade_dates') != 1 or result.get('processed_days') != 1
-                or int(result.get('rows_synced') or 0) <= 0):
-            raise ValueError(f'{name}: target day returned no data; snapshot not published')
+    dependencies.update(_sync_pair(repo, day, moneyflow_factory, chip_factory))
     coverage = repo.coverage(day)
     expected = int(coverage.get('expected_rows') or 0)
     covered = int(coverage.get('covered_rows') or 0)
-    if expected <= 0 or covered / expected < 0.98:
-        raise ValueError(f'target-day valid daily dependency coverage {covered}/{expected} below 98%')
+    if expected <= 0 or covered > expected or covered * 100 < expected * 98:
+        raise PostcloseDependencyError(
+            f'target-day valid daily dependency coverage {covered}/{expected} below 98% or inconsistent',
+            day=day, dependency='intersection', coverage=coverage)
     materializer = materializer_factory()
     snapshot = materializer.materialize(
         strategy_id='a_share_sentiment_v06', allow_shadow=True)
@@ -181,15 +245,16 @@ def main() -> int:
         logger.start(task_name, run_id, {'strategy_id': 'a_share_sentiment_v06', 'repair_inputs': args.repair_inputs})
         try:
             result = refresh_postclose(repair_inputs=args.repair_inputs)
-            archive_warning = result.get('snapshot', {}).get('evidence_archive', {}).get('status') == 'warning'
+            archive_warning = result.get('snapshot', {}).get('evidence_archive', {}).get('status') in (
+                'warning', 'snapshot_only')
             message = result['status'] + (' 证据封存告警' if archive_warning else '')
             logger.finish(task_name, run_id, 'success', message, result)
             print(json.dumps(result, ensure_ascii=False, default=str))
             return 0
         except Exception as exc:
-            logger.finish(task_name, run_id, 'failed', str(exc)[:500],
-                          {'error_code': type(exc).__name__})
-            print(json.dumps({'status': 'failed', 'error': str(exc)[:1000]}, ensure_ascii=False),
+            details = {'error_code': type(exc).__name__, **getattr(exc, 'evidence', {})}
+            logger.finish(task_name, run_id, 'failed', str(exc)[:500], details)
+            print(json.dumps({'status': 'failed', 'error': str(exc)[:1000], **details}, ensure_ascii=False),
                   file=sys.stderr)
             return 1
 

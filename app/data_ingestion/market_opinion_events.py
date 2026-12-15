@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Mapping, Sequence
 
 from app.data_ingestion.market_opinion_semantics import (
@@ -470,10 +470,29 @@ def normalize_event_evidence(
         received_source = "snapshot_upper_bound" if received_at else "missing"
     else:
         received_source = "source_received_at"
+    # Explicit collector observation only. Keep legacy projections without
+    # this field unchanged; neither a receipt nor a snapshot proves first sight.
+    published = _parse_datetime(evidence.get("published_at"))
+    # NewsNow falls back to the crawl clock for effective_time. It must not
+    # become proof of publication just because it was used as source_time.
+    if evidence.get("collection_channel") != "newsnow":
+        published = published or source_time
+    seen_raw = evidence.get("first_seen_at")
+    first_seen = _parse_datetime(seen_raw) if (
+        isinstance(seen_raw, datetime)
+        or (isinstance(seen_raw, str) and re.match(r"^\d{4}-\d\d-\d\d[ T]\d\d:\d\d", seen_raw.strip()))
+    ) else None
+    if first_seen and source_time and first_seen < source_time:
+        first_seen = None
+    supplied_available = _parse_datetime(evidence.get("available_at"))
     available_at = max(
-        [value for value in (source_time, received_at) if value is not None],
+        [value for value in (source_time, published, received_at, first_seen, supplied_available) if value is not None],
         default=None,
     )
+    # v0.6 stores whole seconds. New collector observations must not become
+    # visible up to a second before receipt when persisted as DATETIME.
+    if first_seen and available_at and available_at.microsecond:
+        available_at = available_at.replace(microsecond=0) + timedelta(seconds=1)
     decision_time = _parse_datetime(decision_as_of)
     after_decision_fields: list[str] = []
     if decision_time is not None:
@@ -481,6 +500,10 @@ def normalize_event_evidence(
             after_decision_fields.append("source_time")
         if received_at is not None and received_at > decision_time:
             after_decision_fields.append("received_at")
+        if first_seen and first_seen != received_at and first_seen > decision_time:
+            after_decision_fields.append("first_seen_at")
+        if available_at and available_at > decision_time and not after_decision_fields:
+            after_decision_fields.append("available_at")
     if received_at is None:
         availability_status = "missing_received_at"
     elif after_decision_fields:
@@ -597,7 +620,8 @@ def normalize_event_evidence(
         else None,
         "is_primary_source": primary,
         "source_time": _datetime_text(source_time),
-        "published_at": _datetime_text(_parse_datetime(evidence.get("published_at")) or source_time),
+        "published_at": _datetime_text(published),
+        **({"first_seen_at": _datetime_text(first_seen)} if "first_seen_at" in evidence else {}),
         "received_at": _datetime_text(received_at),
         "received_at_source": received_source,
         "available_at": _datetime_text(available_at),

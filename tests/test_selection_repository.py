@@ -63,6 +63,37 @@ def connection_factory(cursor):
 
 
 class SelectionRepositoryTests(unittest.TestCase):
+    def test_materialization_uses_only_audited_partition_and_available_values(self):
+        cursor = FakeCursor()
+        cutoff = datetime(2026, 12, 15, 11, 0, 0, 500)
+        reference = date(2026, 12, 14)
+        options = dict(
+            daily_kline_operator="<", cutoff_date="2026-12-15",
+            use_pit_fundamental=False, fundamental_date_operator="<",
+            fundamental_as_of_date="2026-12-15", use_realtime=True,
+            use_current_popularity=True, instrument_type="stock", market_board="all",
+            candidate_limit=None, decision_as_of=cutoff,
+        )
+        repo = SelectionRepository(connection_factory(cursor), audited_trade_date=reference)
+        repo.load_candidate_rows(**options)
+        sql, params = cursor.executed[0]
+        self.assertEqual(sql.count("%s"), len(params))
+        self.assertEqual(params[:5], [cutoff] * 3 + [reference, cutoff])
+        self.assertEqual(params[-6:], [cutoff, reference, cutoff, reference, cutoff, 'stock'])
+        self.assertNotIn("MAX(trade_date) AS max_date", sql)
+        for fragment in ("dk.trade_date=%s", "ma.trade_date=dk.trade_date",
+                         "ma.source_trade_date=ma.trade_date", "fid.circ_mv>0",
+                         "mf.net_mf_amount IS NOT NULL", "chip.winner_rate BETWEEN 0 AND 100",
+                         "dk.updated_at<=%s", "fid.updated_at<=%s", "ma.computed_at<=%s",
+                         "mf.updated_at<=%s", "chip.updated_at<=%s", "s2.updated_at<=%s",
+                         "lifecycle.source_updated_at<=%s", "nh2.updated_at<=%s",
+                         "AND trade_date=%s AND updated_at<=%s"):
+            self.assertIn(fragment, sql)
+        invalid = SelectionRepository(connection_factory(cursor), audited_trade_date=cutoff.date())
+        with self.assertRaisesRegex(ValueError, "outside the decision"):
+            invalid.load_candidate_rows(**options)
+        self.assertEqual(len(cursor.executed), 1)
+
     def test_latest_result_meta_keeps_strategy_and_instrument_filters(self):
         expected = {"run_id": "run-1", "strategy_id": "test_strategy"}
         cursor = FakeCursor(fetchone_values=[expected])

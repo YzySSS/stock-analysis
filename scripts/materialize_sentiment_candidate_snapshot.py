@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
             message=(
                 f"snapshot={result.get('snapshot_id') or result.get('dual_input_hash')} "
                 f"coverage={result.get('coverage_ratio')}"
-                + (" 证据封存告警" if result['evidence_archive']['status'] == 'warning' else "")
+                + (" 证据封存告警" if result['evidence_archive']['status'] != 'sealed' else "")
             ),
             metadata=payload,
         )
