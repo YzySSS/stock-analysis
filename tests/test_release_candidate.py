@@ -16,8 +16,7 @@ class ReleaseCandidateTests(unittest.TestCase):
     def setUp(self):
         self.status = "?? AGENTS.md\0"
         self.git = self.enterContext(patch.object(release, "_git", side_effect=self.git_output))
-        self.tags = self.enterContext(patch("scripts.run_automatic_strategy_observation._git_output",
-                                            side_effect=self.tag_output))
+        self.tags = self.enterContext(patch.object(release, "_tag_output", side_effect=self.tag_output))
         self.identity = self.enterContext(patch("app.shared.research_identity.implementation_identity",
                                                return_value=IDENTITY))
         db = self.db = self.enterContext(patch("app.shared.db.mysql_read_conn"))
@@ -42,6 +41,14 @@ class ReleaseCandidateTests(unittest.TestCase):
         previous = release.check(HEAD, observation_date="2026-12-15")
         self.assertNotEqual(previous["campaigns"][0]["campaign_id"], report["campaigns"][0]["campaign_id"])
         self.db.assert_not_called()
+
+    def test_local_preflight_never_imports_settings_or_database_runtime(self):
+        with patch.dict('sys.modules', {
+            "app.shared.db": None, "app.shared.settings": None,
+            "app.stock_selection.automatic_observation": None,
+            "scripts.run_automatic_strategy_observation": None,
+        }):
+            self.assertEqual(release.check(HEAD, observation_date=DATE)["status"], "local_verified")
 
     def test_sha_and_worktree_fail_before_registries_or_mysql(self):
         for sha, self.status, why in (

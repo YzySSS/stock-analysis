@@ -8,7 +8,7 @@ from typing import Any
 
 from app.shared.db import mysql_read_conn
 from app.shared.strategy_loader import StrategyLoader
-from app.stock_selection.automatic_observation import discover_automatic_observation_policies
+from app.stock_selection.observation_policy import discover_automatic_observation_policies
 from app.stock_selection.factor_evaluation_v2 import _json_value, _to_float
 
 

@@ -20,6 +20,7 @@ from app.shared.mysql_lock import (
     release_mysql_advisory_lock,
 )
 from app.shared.task_log import TaskRunLogger
+from app.stock_selection.observation_policy import verify_policy_tags
 from app.stock_selection.automatic_observation import (
     AutomaticObservationCampaignService,
 )
@@ -45,40 +46,7 @@ def verify_deployed_strategy_tags(
     *,
     today: date,
 ) -> dict[str, Any]:
-    dirty = _git_output("status", "--porcelain", "--untracked-files=no")
-    if dirty:
-        raise RuntimeError(
-            "automatic strategy observation requires a clean tracked worktree"
-        )
-    head = _git_output("rev-parse", "HEAD")
-    policies = service.policies(today=today)
-    tags = sorted(
-        {
-            tag
-            for policy in policies
-            for tag in (
-                policy.baseline_immutable_tag,
-                policy.candidate_immutable_tag,
-            )
-        }
-    )
-    resolved = {}
-    for tag in tags:
-        tag_commit = _git_output("rev-list", "-n", "1", tag)
-        if not tag_commit:
-            raise RuntimeError(f"immutable strategy tag not found: {tag}")
-        try:
-            _git_output("merge-base", "--is-ancestor", tag_commit, head)
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(
-                f"immutable strategy tag {tag} is not an ancestor of deployed HEAD"
-            ) from exc
-        resolved[tag] = tag_commit
-    return {
-        "head": head,
-        "policies": policies,
-        "tags": resolved,
-    }
+    return verify_policy_tags(service.policies(today=today), _git_output)
 
 
 def wait_for_call_auction_snapshot(

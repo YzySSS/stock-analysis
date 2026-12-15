@@ -42,12 +42,15 @@ def _dirty():
     return None
 
 
+def _tag_output(*args):
+    return _git(*args).strip()
+
+
 def _verify_tags(day):
     from app.shared.strategy_loader import StrategyLoader
-    from app.stock_selection.automatic_observation import AutomaticObservationCampaignService
-    from scripts.run_automatic_strategy_observation import verify_deployed_strategy_tags
+    from app.stock_selection.observation_policy import discover_automatic_observation_policies, verify_policy_tags
 
-    return verify_deployed_strategy_tags(AutomaticObservationCampaignService(loader=StrategyLoader()), today=day)
+    return verify_policy_tags(discover_automatic_observation_policies(StrategyLoader(), today=day), _tag_output)
 
 
 def _check_registration(cursor, campaign, day, now, identity):
