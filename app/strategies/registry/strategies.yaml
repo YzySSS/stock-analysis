@@ -26,6 +26,8 @@ automatic_observation_defaults:
         epoch: opening_window_v2_20261216
       - start_on: "2026-12-18"
         epoch: opening_window_v2_20261218
+      - start_on: "2026-12-21"
+        epoch: opening_window_v2_20261221
 
 strategies:
   - id: a_share_sentiment
