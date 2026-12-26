@@ -10,6 +10,8 @@
 
 [12 月 15 日验收问题与候选修复对照](deploy/ACCEPTANCE_FIXES_20261215.md)：先确认目标提交和冻结研究身份。本地测试不代表已部署、实盘收益或生产性能达标。
 
+[Phase 1～4 云端发布与交易日验收指令](deploy/OPENCLAW_PHASE1_4_ACCEPTANCE_20261226.md) · [可选行情与资金整批接入](deploy/QUOTE_BRIDGE.md)。本轮默认不引入新供应商，不修改冻结评分；12 月 28 日启用独立开盘观察周期，旧周期仅供复核。
+
 **升级前看 [数据与研究链路交付、验证和回退](deploy/REFACTOR_ACCEPTANCE.md)**。需先执行增量迁移 0041，采集、API、定时物化和 Worker 同步升级。旧资金行不推测时间，缺真实源时钟时不能用于严格确认。研究对照不改历史分数、持仓或下单。
 
 股票选股仅保留 A 股舆情系列。以 [注册表](app/strategies/registry/strategies.yaml) 和运行能力接口为准。提交必须指定策略，不会自动晋级：
@@ -131,6 +133,12 @@ curl http://127.0.0.1:8000/api/selection/runs/<run_id>
 ```bash
 PYTHONPATH=. .venv/bin/python scripts/run_strategy_sentiment_refresh.py
 ```
+
+### 买前研究与证据
+
+选股页将全市场手动重算（`refresh_snapshot=true`）与仅读取已发布快照（`published_only=true`）分开，两个选项互斥。两者均使用 `POST /api/selection/run`，必须指定策略；202 仅表示受理，重算在 Worker 中只读本地输入，仅读取缺少快照时拒绝。展示和保存以同一决策价格为准，过期、有效期未知或资金未核实时不能作为当前确认。原始评级仅供研究。
+
+买前 10:59、13:29、14:29 双轨快照与 0.6 定时物化独立，不能互相补证。完整封存的 0.6 盘中任务可用 `python -m scripts.audit_intraday_evidence --task-run-id <物化任务号>` 只读核查；需要对应数据库和独立封存，measured 不是研究验收通过或交易建议。
 
 ## 常用后台任务
 
