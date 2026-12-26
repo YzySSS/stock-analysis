@@ -132,6 +132,13 @@ def classify(name: str, data: dict, now: datetime, max_age_seconds: int) -> tupl
         overview = data.get("market_overview")
         if not isinstance(overview, dict):
             return "invalid_content", None
+        # A read-time guard can invalidate the aggregate without claiming a
+        # measured live count. Never let an affirmative flag bypass checks below.
+        guard = overview.get("freshness_status")
+        if guard in ("stale", "unknown_time", "outside_session", "degraded"):
+            return guard, _seconds(now, overview.get("earliest_quote_time"))
+        if guard not in (None, "fresh"):
+            return "invalid_content", None
         expected, total, fresh, batches = (overview.get(key) for key in (
             "expected_total", "total", "fresh_count", "snapshot_batch_count"))
         if (any(type(n) is not int or n < 0 for n in (expected, total, fresh, batches))

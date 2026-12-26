@@ -9,6 +9,7 @@ import threading
 import uuid
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import datetime, time
 from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.jobs.errors import infer_error_code, sanitize_error_message
 from app.jobs.mysql_state import MySQLJobStateRepository, MySQLJobTable, StaleRecoveryResult
 from app.shared.db import mysql_conn
+from app.shared.market_clock import to_shanghai_wall_clock
 from app.shared.task_log import TaskRunLogger
 
 
@@ -61,6 +63,22 @@ class _IntradayTaskPayload(BaseModel):
     code: str = Field(min_length=1, max_length=16)
     trade_date: str | None = Field(default=None, max_length=10)
     refresh: bool
+    through: str | None = None
+
+
+def _enrichment_window(trade_date: str, through: str | None) -> tuple[str, int]:
+    """Closed minute bars only, excluding the lunch break and auction."""
+    if through:
+        quote = to_shanghai_wall_clock(datetime.fromisoformat(through))
+        if quote.date().isoformat() != trade_date:
+            raise ValueError("enrichment date does not match recorded quote")
+        minute = quote.hour * 60 + quote.minute
+    else:
+        minute = 15 * 60
+    morning = min(120, max(0, minute - (9 * 60 + 30)))
+    afternoon = min(120, max(0, minute - 13 * 60))
+    end = (13 * 60 + afternoon) if afternoon else (9 * 60 + 30 + morning)
+    return f"{trade_date} {time(end // 60, end % 60)}", morning + afternoon
 
 
 class _DeepReviewTaskPayload(BaseModel):
@@ -112,6 +130,7 @@ def _intraday_subprocess_entry(
     code: str,
     trade_date: str | None,
     refresh: bool,
+    through: str | None = None,
 ) -> None:
     """Spawn target: no inherited SQLAlchemy pool or API process state."""
 
@@ -122,6 +141,7 @@ def _intraday_subprocess_entry(
             code=code,
             trade_date=trade_date,
             refresh=refresh,
+            through=through,
         )
         sender.send(
             {
@@ -153,6 +173,7 @@ def _run_intraday_isolated(
     code: str,
     trade_date: str | None,
     refresh: bool,
+    through: str | None = None,
     timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Run AkShare work in a spawn child that can be terminated on timeout.
@@ -172,6 +193,7 @@ def _run_intraday_isolated(
             "code": code,
             "trade_date": trade_date,
             "refresh": refresh,
+            "through": through,
         },
         name=f"intraday-provider-{code}",
     )
@@ -287,6 +309,11 @@ class DurableTaskRepository:
     def enqueue_spec(self, spec: DurableTaskSpec) -> dict[str, Any]:
         with self._connect() as conn:
             with conn.cursor() as cursor:
+                if spec.job_type == SELECTION_INTRADAY_ENRICHMENT_JOB:
+                    completed = self._completed_enrichment(cursor, spec)
+                    if completed:
+                        return {"task_id": completed, "job_type": spec.job_type,
+                                "status": "success", "deduplicated": True}
                 persisted_task_id = self.insert_with_cursor(cursor, spec)
         return {
             "task_id": persisted_task_id,
@@ -294,6 +321,39 @@ class DurableTaskRepository:
             "status": "queued",
             "deduplicated": persisted_task_id != spec.task_id,
         }
+
+    @staticmethod
+    def _completed_enrichment(cursor: Any, spec: DurableTaskSpec) -> str | None:
+        """Never trust a successful but empty result or data removed by retention."""
+        code, day = spec.payload["code"], spec.payload["trade_date"]
+        through, expected = _enrichment_window(day, spec.payload.get("through"))
+        if not expected:
+            return None
+        cursor.execute(
+            """
+            SELECT task_id FROM durable_task
+            WHERE related_entity_id=%s AND job_type=%s AND idempotency_key=%s
+              AND status='success'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (code, spec.job_type, spec.idempotency_key),
+        )
+        previous = cursor.fetchone()
+        if not previous:
+            return None
+        cursor.execute(
+            """
+            SELECT COUNT(*) AS covered FROM stock_intraday_bar
+            WHERE code=%s AND trade_date=%s AND minute_time<=%s
+              AND DATE(minute_time)=%s AND SECOND(minute_time)=0 AND close>0
+              AND (TIME(minute_time) BETWEEN '09:31:00' AND '11:30:00'
+                OR TIME(minute_time) BETWEEN '13:01:00' AND '15:00:00')
+            """,
+            (code, day, through, day),
+        )
+        if int((cursor.fetchone() or {}).get("covered") or 0) == expected:
+            return str(previous["task_id"])
+        return None
 
     def get_claimed(self, task_id: str, worker_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -438,13 +498,17 @@ class DurableTaskService:
             )
         )
 
-    def enqueue_selection_enrichment(self, code: str, trade_date: str) -> dict[str, Any]:
+    def enqueue_selection_enrichment(
+        self, code: str, trade_date: str, *, through: str | None = None,
+    ) -> dict[str, Any]:
+        cutoff, _ = _enrichment_window(trade_date, through)
         return self.repository.enqueue_spec(
             build_task_spec(
                 SELECTION_INTRADAY_ENRICHMENT_JOB,
-                {"schema_version": 1, "code": code, "trade_date": trade_date, "refresh": False},
+                {"schema_version": 1, "code": code, "trade_date": trade_date,
+                 "through": cutoff, "refresh": False},
                 related_entity_id=code,
-                idempotency_value=f"{code}:{trade_date}",
+                idempotency_value=f"{code}:{cutoff}",
             )
         )
 
@@ -555,11 +619,17 @@ class DurableTaskService:
             raise ValueError(f"invalid durable task payload: {exc}") from exc
 
         if job_type in {INTRADAY_REFRESH_JOB, SELECTION_INTRADAY_ENRICHMENT_JOB}:
-            return _run_intraday_isolated(
+            result = _run_intraday_isolated(
                 code=str(validated.code),
                 trade_date=str(validated.trade_date) if validated.trade_date else None,
                 refresh=bool(validated.refresh),
+                **({"through": validated.through}
+                   if job_type == SELECTION_INTRADAY_ENRICHMENT_JOB and validated.through else {}),
             )
+            if (job_type == SELECTION_INTRADAY_ENRICHMENT_JOB and validated.through
+                    and result.get("source_status") in ("partial", "empty")):
+                raise RuntimeError("incomplete selection minute window; missing bars remain")
+            return result
         if job_type == TRACKING_DEEP_REVIEW_JOB:
             from app.tracking.deep_review import DeepReviewJobService, call_deepseek_review
 

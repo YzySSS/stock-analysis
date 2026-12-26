@@ -122,12 +122,29 @@ def capture_news(items, *, provider, mode="live_observation", code=None,
         bundle = {"schema": SCHEMA, "sealed_at": local_now(), "provider": provider,
                   "mode": mode, "rows": rows, "full_history_backtest_available": False}
         ref = (archive or NewsHistoryArchive()).put("news", bundle)
-        return {"status": "sealed", "rows": len(rows), **ref}
+        return {"status": "sealed", "rows": len(rows), "provider": provider,
+                "sealed_at": bundle["sealed_at"], **ref}
     except Exception as exc:
         reason = f"{type(exc).__name__}: {str(exc)[:200]}"
         log.warning("新闻版本封存告警 provider=%s: %s", provider, reason)
         return {"status": "warning", "rows": 0, "reason": reason,
                 "full_history_backtest_available": False}
+
+
+def live_receipts(events, *, dry_run=False):
+    """Compact independent evidence for task_run_log, never paths or article bodies."""
+    receipts = [
+        {key: event[key] for key in ("provider", "sealed_at", "rows", "sha256")}
+        for event in events if event.get("status") == "sealed"
+    ]
+    warnings = len(events) - len(receipts)
+    return {
+        "status": ("skipped_dry_run" if dry_run else "warning" if warnings
+                   else "sealed" if receipts else "empty"),
+        "batches": len(events), "warnings": warnings,
+        "rows": sum(row["rows"] for row in receipts),
+        "receipts": receipts, "full_history_backtest_available": False,
+    }
 
 
 def strict_asof(rows, as_of: str) -> list[dict]:

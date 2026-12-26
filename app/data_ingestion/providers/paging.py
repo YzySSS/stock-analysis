@@ -9,15 +9,73 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
 
 import requests
 from urllib3.exceptions import ProtocolError, ReadTimeoutError
 from urllib3.util import Timeout
 
 from .deadline import RealtimeFetchTimeout, remaining_seconds
+from .executor import failure_reason
 
 
 _INTERVAL = 0.5
+
+
+class FeedFailure(RuntimeError):
+    """No provider response, URL or request headers enter task/state logs."""
+
+    def __init__(self, feed, error, progress):
+        reason = failure_reason(error)
+        stage = (progress or {}).get("stage")
+        cause = error.args[0] if error.args else None
+        self.retry_after_seconds = 0
+        if reason in ("rate_limited", "permission_denied"):
+            category = "access"
+            detail = reason
+            headers = getattr(getattr(error, "response", None), "headers", {})
+            delay = headers.get("Retry-After") if headers else None
+            if isinstance(delay, str) and re.fullmatch(r"[0-9]{1,7}", delay):
+                self.retry_after_seconds = int(delay)
+        elif isinstance(error, RealtimeFetchTimeout):
+            category = "transport"
+            detail = "page_budget" if "remaining pages" in str(error) else "batch_deadline"
+        elif isinstance(error, requests.ConnectTimeout):
+            category, detail = "transport", "connect_timeout"
+        elif isinstance(error, requests.ReadTimeout) or isinstance(cause, ReadTimeoutError):
+            category, detail = "transport", "read_timeout"
+        elif isinstance(error, InvalidPage):
+            category, detail = "decode", error.code
+        elif isinstance(error, requests.RequestException) or reason == "timeout":
+            category, detail = "transport", reason
+        elif stage in ("frame", "decode", "count"):
+            category, detail = "decode", "schema_or_payload"
+        else:
+            category, detail = "transport", reason
+        if progress is not None:
+            progress.update(failure_class=category, failure_code=detail)
+        self.category = category
+        self.detail = detail
+        super().__init__(f"{feed} source unavailable: {reason}")
+
+
+class InvalidPage(ValueError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+@contextmanager
+def _decode_timer(session, progress):
+    # Keep request time separate from HTML parsing, including a failed page.
+    if not isinstance(session, _SerialSession) or progress is None:
+        yield
+        return
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        progress["decode_ms"] = progress.get("decode_ms", 0) + round((time.monotonic() - started) * 1000)
 
 
 class _SerialSession(requests.Session):
@@ -101,6 +159,10 @@ class _Pages:
             finally:
                 if serial and self.progress is not None:
                     elapsed = time.monotonic() - started - (self.session.waited - previous_wait)
+                    self.progress["requests"] = self.progress.get("requests", 0) + 1
+                    self.progress["request_ms"] = self.progress.get("request_ms", 0) + round(elapsed * 1000)
+                    if elapsed >= 2:
+                        self.progress["slow_requests"] = self.progress.get("slow_requests", 0) + 1
                     self.progress.update(retry_count=self.retries, throttle_seconds=round(self.session.waited, 3))
                     if elapsed > self.progress.get("slowest_seconds", 0):
                         self.progress.update(slowest_seconds=round(elapsed, 3), slowest_page=page)
@@ -135,11 +197,11 @@ def spot_frame(session, sdk, progress=None):
     transport = _Pages(session, progress)
     raw = transport.get(sdk.zh_sina_a_stock_count_url, 0).strip()
     if not re.fullmatch(r'(?:[0-9]{1,5}|"[0-9]{1,5}")', raw):
-        raise ValueError("invalid spot page count")
+        raise InvalidPage("spot_count", "invalid spot page count")
     total = int(raw.strip('"'))
     params = sdk.zh_sina_a_stock_payload
     if not 0 < total <= 8000 or (params["num"], params["sort"], params["asc"]) != ("80", "symbol", "1"):
-        raise ValueError("unexpected spot pagination")
+        raise InvalidPage("spot_pagination", "unexpected spot pagination")
     records = []
     previous = None
     for offset in range(0, total, 80):
@@ -151,18 +213,19 @@ def spot_frame(session, sdk, progress=None):
                              params=dict(params, page=number))
         if progress is not None:
             progress.update(stage="decode")
-        try:
-            page = json.loads(text)
-        except json.JSONDecodeError:
-            page = sdk.demjson.decode(text)
+        with _decode_timer(session, progress):
+            try:
+                page = json.loads(text)
+            except json.JSONDecodeError:
+                page = sdk.demjson.decode(text)
         if not isinstance(page, list) or len(page) != min(total - offset, 80):
-            raise ValueError("incomplete spot page")
+            raise InvalidPage("spot_length", "incomplete spot page")
         for row in page:
             code = row["symbol"]
             if (not re.fullmatch(r"(sh|sz|bj)[0-9]{6}", code)
                     or (previous is not None and code <= previous)
                     or row.get("code", code[2:]) != code[2:]):
-                raise ValueError("invalid or non-ascending spot symbol")
+                raise InvalidPage("spot_identity", "invalid or non-ascending spot symbol")
             previous = code
             records.append({label: row[key] for key, label in _SPOT.items()})
     if progress is not None:
@@ -187,22 +250,22 @@ def flow_page(text, page, expected_pages=None):
     # satisfy the variable tail length check.
     if (len(markers) != 1 or len(soup.find_all("table")) != 1 or len(soup.find_all("tbody")) != 1
             or not re.search(r"</tbody>\s*</table>", text, re.IGNORECASE)):
-        raise ValueError("ambiguous or incomplete THS page")
+        raise InvalidPage("ths_document", "ambiguous or incomplete THS page")
     match = re.fullmatch(r"([0-9]+)/([0-9]+)", markers[0].get_text(strip=True))
     if not match or int(match[1]) != page:
-        raise ValueError("invalid THS page marker")
+        raise InvalidPage("ths_page_marker", "invalid THS page marker")
     pages = int(match[2])
     if not page <= pages <= 120 or (expected_pages is not None and pages != expected_pages):
-        raise ValueError("invalid THS page count")
+        raise InvalidPage("ths_page_count", "invalid THS page count")
     table = soup.find("table")
     if not table or tuple(th.get_text(strip=True) for th in table.find_all("th")) != _FLOW_HEADER:
-        raise ValueError("invalid THS columns")
+        raise InvalidPage("ths_columns", "invalid THS columns")
     result = []
     for tr in table.select("tbody tr"):
         cells = [td.get_text(strip=True) for td in tr.find_all("td")]
         if (len(cells) != len(_FLOW_COLUMNS) or cells[0] != str((page - 1) * 50 + len(result) + 1)
                 or not re.fullmatch(r"[0-9]{6}", cells[1])):
-            raise ValueError("invalid THS row identity")
+            raise InvalidPage("ths_row_identity", "invalid THS row identity")
         # Preserve SDK read_html integer semantics, including mandatory
         # active-name verification of leading-zero symbols downstream.
         record = dict(zip(_FLOW_COLUMNS, cells, strict=True))
@@ -210,7 +273,7 @@ def flow_page(text, page, expected_pages=None):
         record["序号"] = int(cells[0])
         result.append(record)
     if not 1 <= len(result) <= 50 or (page < pages and len(result) != 50):
-        raise ValueError("incomplete THS page")
+        raise InvalidPage("ths_length", "incomplete THS page")
     return pages, result
 
 
@@ -227,13 +290,14 @@ def flow_frame(session, headers, progress=None):
         text = transport.get(_FLOW_URL.format(page), page, pages, headers=headers)
         if progress is not None:
             progress.update(stage="decode")
-        pages, rows = flow_page(text, page, pages)
+        with _decode_timer(session, progress):
+            pages, rows = flow_page(text, page, pages)
         if progress is not None:
             progress.update(pages=pages)
         for row in rows:
             code = row["股票代码"]
             if previous is not None and code >= previous:
-                raise ValueError("duplicate or non-descending THS code")
+                raise InvalidPage("ths_order", "duplicate or non-descending THS code")
             previous = code
         records.extend(rows)
         page += 1

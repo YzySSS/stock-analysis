@@ -51,11 +51,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--wait-ready", choices=("intraday", "prebuy"),
+        help="wait within the real cron slot for a complete, recent quote batch",
+    )
+    parser.add_argument(
         "--max-picks",
         type=int,
         help="optional formal selection cap; defaults to the strategy configuration",
     )
     args = parser.parse_args(argv)
+    from app.stock_selection.scheduled_inputs import local_time, wait_for_inputs
+    slot = local_time().replace(second=0, microsecond=0)
 
     run_id = f"{TASK_NAME}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
     metadata = {
@@ -68,9 +74,20 @@ def main(argv: list[str] | None = None) -> int:
     }
     logger = TaskRunLogger()
     logger.start(TASK_NAME, run_id, metadata=metadata)
+    lock = None
     try:
         from app.backtest.sentiment_evidence import archiving_materializer, seal_published_result
         service = archiving_materializer()
+        if args.wait_ready and (args.wait_ready == "prebuy" or "09:25" <= slot.strftime("%H:%M") < "15:04"):
+            from app.shared.mysql_lock import acquire_mysql_advisory_lock, release_mysql_advisory_lock
+            lock = acquire_mysql_advisory_lock("sentiment_scheduled_intraday", timeout_seconds=0)
+            if lock is None:
+                raise RuntimeError("scheduled materializer already running")
+            ready = wait_for_inputs(slot, prebuy=args.wait_ready == "prebuy")
+            metadata.update(trigger=args.wait_ready, readiness=ready)
+            if not ready["ready"]:
+                raise RuntimeError("scheduled inputs unavailable: " + ready["reason"])
+            service.bind_schedule(batch_id=ready["batch_id"], earliest=slot, deadline=ready["deadline"])
         if args.dual_run:
             result = service.materialize_dual(max_picks=args.max_picks)
         else:
@@ -79,6 +96,13 @@ def main(argv: list[str] | None = None) -> int:
                 allow_shadow=bool(args.allow_shadow),
                 max_picks=args.max_picks,
             )
+        if result.get("status") != "success":
+            payload = {**metadata, **result, "status": "rejected",
+                       "error_code": "SENTIMENT_SNAPSHOT_NOT_PUBLISHED"}
+            logger.finish(TASK_NAME, run_id, "failed", message="未完成快照发布",
+                          error_code=payload["error_code"], metadata=payload)
+            print(json.dumps(payload, ensure_ascii=False, default=str), file=sys.stderr)
+            return 2
         result["evidence_archive"] = seal_published_result(
             result, input_events=service.evidence_archive_events)
         payload = {**metadata, **result}
@@ -128,8 +152,11 @@ def main(argv: list[str] | None = None) -> int:
             error_code=type(exc).__name__,
             metadata=payload,
         )
-        print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps(payload, ensure_ascii=False, default=str), file=sys.stderr)
         return 1
+    finally:
+        if lock is not None:
+            release_mysql_advisory_lock(lock)
 
 
 if __name__ == "__main__":

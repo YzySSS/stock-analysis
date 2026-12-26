@@ -57,11 +57,13 @@ class ClockTests(unittest.TestCase):
 
     def test_opening_wait_requires_one_current_batch_at_publication_floor(self):
         from app.stock_selection.source_windows import quote_window_sql
-        for count, batch, ready in ((97, "current", False), (98, None, False),
-                                    (98, "current", True), (101, "current", False)):
-            with self.subTest(count=count, batch=batch):
+        for count, sh_sz, batch, ready in ((97, 89, "current", False), (98, 89, None, False),
+                                           (98, 88, "current", False), (98, 89, "current", True),
+                                           (101, 90, "current", False)):
+            with self.subTest(count=count, sh_sz=sh_sz, batch=batch):
                 conn, cursor = connection_with_results([])
-                cursor.fetchone.side_effect = [{"expected_entities": 100}, {
+                cursor.fetchone.side_effect = [{"expected_entities": 100, "expected_sh_sz": 90}, {
+                    "actual_sh_sz": sh_sz,
                     "actual_entities": count, "latest_quote_time": datetime(2026, 12, 16, 9, 26),
                     "batch_id": batch}]
                 result = AutomaticObservationCampaignRepository(connection_factory=lambda **kw: conn).quote_readiness(

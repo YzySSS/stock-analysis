@@ -86,18 +86,21 @@ class AutomaticObservationCampaignRepository:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT COUNT(*) AS expected_entities
+                    SELECT COUNT(*) AS expected_entities,
+                           SUM(LEFT(code, 3) IN ('sh.', 'sz.')) AS expected_sh_sz
                     FROM stock_basic
                     WHERE instrument_type='stock'
                       AND COALESCE(is_delisted, 0)=0
                     """
                 )
-                expected = int(
-                    (cursor.fetchone() or {}).get("expected_entities") or 0
-                )
+                universe = cursor.fetchone() or {}
+                expected = int(universe.get("expected_entities") or 0)
+                expected_sh_sz = int(universe.get("expected_sh_sz") or 0)
                 cursor.execute(
                     f"""
                     SELECT COUNT(DISTINCT realtime.code) AS actual_entities,
+                           COUNT(DISTINCT CASE WHEN LEFT(realtime.code, 3) IN ('sh.', 'sz.')
+                                               THEN realtime.code END) AS actual_sh_sz,
                            MAX(realtime.batch_id) AS batch_id,
                            MAX(realtime.quote_time) AS latest_quote_time
                     FROM stock_realtime_snapshot realtime
@@ -113,6 +116,7 @@ class AutomaticObservationCampaignRepository:
                 )
                 row = cursor.fetchone() or {}
         actual = int(row.get("actual_entities") or 0)
+        actual_sh_sz = int(row.get("actual_sh_sz") or 0)
         coverage = round(actual / expected, 8) if expected else 0.0
         latest_quote_time = row.get("latest_quote_time")
         required_quote_time = datetime.fromisoformat(
@@ -123,6 +127,9 @@ class AutomaticObservationCampaignRepository:
             and latest_quote_time >= required_quote_time
             and latest_quote_time < datetime.combine(signal_date, dt_time(9, 29))
             and actual / expected >= minimum_coverage
+            and 0 < actual_sh_sz <= expected_sh_sz <= expected
+            and actual_sh_sz <= actual
+            and actual_sh_sz / expected_sh_sz >= minimum_coverage
         )
         return {
             "ready": ready,
@@ -134,6 +141,9 @@ class AutomaticObservationCampaignRepository:
             ),
             "expected_entities": expected,
             "actual_entities": actual,
+            "expected_sh_sz": expected_sh_sz,
+            "actual_sh_sz": actual_sh_sz,
+            "coverage_sh_sz": round(actual_sh_sz / expected_sh_sz, 8) if expected_sh_sz else None,
             "coverage_ratio": coverage,
             "minimum_coverage": minimum_coverage,
         }

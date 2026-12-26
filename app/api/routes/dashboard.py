@@ -4,6 +4,7 @@ import json
 import re
 import threading
 import time
+from datetime import datetime, time as wall_time
 from typing import Literal, Annotated, Any
 
 from fastapi import APIRouter, Query
@@ -14,6 +15,7 @@ from app.error_learning.tracker import SelectionResultTracker
 from app.market_timing.intraday_alert import build_intraday_market_risk_alert
 from app.market_timing.service import build_market_timing_signal
 from app.shared.cache import get_cache_backend
+from app.shared.market_clock import SHANGHAI_TZ, to_shanghai_wall_clock
 
 router = APIRouter(tags=["dashboard"])
 _DASHBOARD_REPOSITORY = DashboardRepository()
@@ -35,7 +37,7 @@ def get_index_series(
 
 
 _DASHBOARD_CACHE_FRESH_SECONDS = 30.0
-_DASHBOARD_CACHE_STORAGE_SECONDS = 900.0
+_DASHBOARD_CACHE_STORAGE_SECONDS = 60.0
 _DASHBOARD_CACHE_LOCKS = {limit: threading.Lock() for limit in range(1, 21)}
 
 
@@ -1400,6 +1402,64 @@ def _dashboard_leadership() -> dict | None:
     return _compact_leadership(MarketScenarioForecastRepository().latest(include_forecasts=False))
 
 
+def _dashboard_at_read(payload: dict, *, now: datetime | None = None) -> dict:
+    """Keep the source timestamp. A cache hit cannot renew a 180s quote."""
+    overview = dict(payload.get("market_overview") or {})
+    if "fresh_count" not in overview:
+        return payload
+    current = to_shanghai_wall_clock(now or datetime.now(SHANGHAI_TZ))
+    session = (wall_time(9, 15) <= current.time() <= wall_time(11, 30)
+               or wall_time(13) <= current.time() <= wall_time(15))
+    try:
+        oldest, newest, received = (
+            to_shanghai_wall_clock(datetime.fromisoformat(str(overview.get(key))))
+            for key in ("earliest_quote_time", "latest_quote_time", "latest_received_at")
+        )
+    except ValueError:
+        oldest = newest = received = None
+    expected, total, fresh = (overview.get(k) for k in ("expected_total", "total", "fresh_count"))
+    if not session:
+        status = "outside_session"
+    elif not oldest or not oldest <= newest <= received <= current:
+        status = "unknown_time"
+    elif (overview.get("trade_date") != str(current.date()) or oldest.date() != current.date()
+          or (current - oldest).total_seconds() > 180):
+        status = "stale"
+    elif (overview.get("snapshot_batch_count") != 1
+          or any(type(x) is not int for x in (expected, total, fresh))
+          or not 0 < fresh <= total <= expected or fresh * 100 < expected * 98):
+        status = "degraded"
+    else:
+        status = "fresh"
+    overview.update(freshness_status=status, freshness_checked_at=current.isoformat(),
+                    fresh_count_at_capture=fresh)
+    if status != "fresh":
+        # The aggregate has no row-level expiry histogram. Once the first
+        # quote expires the live count is unknown, not a synthetic zero.
+        if status in ("outside_session", "stale", "unknown_time"):
+            overview["fresh_count"] = 0 if status == "outside_session" else None
+            overview["fresh_ratio"] = 0.0 if status == "outside_session" else None
+        # Do not re-score a stale batch or invent zero fresh rows to force
+        # the risk overlay off. Preserve the original raw evidence in cache.
+        reason = {
+            "outside_session": "当前不在连续行情检查时段",
+            "stale": "行情超过时效，无法确认当前市场宽度",
+            "unknown_time": "行情时钟不完整或顺序异常",
+            "degraded": "单批行情或新鲜覆盖不满足检查条件",
+        }[status]
+        original = overview.get("risk_alert") or {}
+        overview["risk_alert"] = {
+            **original, "active": False, "level": "none", "level_label": "未确认",
+            "title": "普跌预警数据暂不可用", "summary": reason, "evidence": [],
+            "data_quality": {
+                **(original.get("data_quality") or {}), "status": status, "ready": False,
+                "fresh_count": overview["fresh_count"], "fresh_ratio": overview.get("fresh_ratio"),
+                "reasons": [reason],
+            },
+        }
+    return {**payload, "market_overview": overview}
+
+
 @router.get("/dashboard/summary")
 def dashboard_summary(
     limit: Annotated[int, Query(ge=1, le=20)] = 5,
@@ -1421,29 +1481,36 @@ def dashboard_summary(
             payload = _compact_dashboard_payload({'hot_themes': _dashboard_hot_themes(limit=8), 'emotion_board': _dashboard_emotion_board(limit=10)})
         keys = {'summary': ('latest_trade_date', 'market_overview', 'market_leadership', 'latest_tracking_count', 'latest_tracking_avg_price_change_pct', 'latest_tracking_preview', 'latest_selection_summary'),
                 'timing': ('market_timing',), 'emotion': ('hot_themes', 'emotion_board')}[section]
-        return {key: payload.get(key) for key in keys}
+        result = {key: payload.get(key) for key in keys}
+        if section == "summary":
+            if limit == 8:
+                from app.display_cache.service import request_metadata
+                result["cache"] = request_metadata("dashboard", cached)
+            return _dashboard_at_read(result)
+        return result
     if not compact:
-        return _build_dashboard_summary(limit, compact=False)
+        return _dashboard_at_read(_build_dashboard_summary(limit, compact=False))
 
     if limit == 8:
-        from app.display_cache.service import get
-        return get('dashboard')
+        from app.display_cache.service import get_with_metadata
+        payload, metadata = get_with_metadata('dashboard')
+        return _dashboard_at_read({**payload, "cache": metadata})
 
     cached = _get_cached_dashboard(limit)
     if cached is not None:
         payload, age_seconds = cached
         if age_seconds >= _DASHBOARD_CACHE_FRESH_SECONDS:
             _start_dashboard_refresh(limit)
-        return payload
+        return _dashboard_at_read(payload)
 
     lock = _DASHBOARD_CACHE_LOCKS[limit]
     with lock:
         cached = _get_cached_dashboard(limit)
         if cached is not None:
-            return cached[0]
+            return _dashboard_at_read(cached[0])
         payload = _build_dashboard_summary(limit, compact=True)
         _cache_dashboard(limit, payload)
-        return payload
+        return _dashboard_at_read(payload)
 
 
 @router.get("/dashboard/risk-alert")
@@ -1452,5 +1519,6 @@ def dashboard_risk_alert() -> dict:
     cached = entry('dashboard')
     # On a miss only read the market/risk source. Do not hydrate themes,
     # timing evidence, the emotion board or tracking just for this banner.
-    overview = (cached['payload'].get('market_overview') or {}) if cached else _dashboard_market_overview()
+    payload = cached['payload'] if cached else {"market_overview": _dashboard_market_overview()}
+    overview = _dashboard_at_read(payload).get('market_overview') or {}
     return {"risk_alert": overview.get("risk_alert")}

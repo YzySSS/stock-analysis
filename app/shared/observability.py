@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import defaultdict, deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Deque
@@ -91,12 +92,27 @@ class RequestMetrics:
 request_metrics = RequestMetrics()
 
 
+@dataclass
+class RequestDatabaseTime:
+    """Across FastAPI's copied worker context, keep only elapsed times, never SQL."""
+    sql_ms: float = 0.0
+    pool_wait_ms: float = 0.0
+
+
+request_database_time: ContextVar[RequestDatabaseTime | None] = ContextVar(
+    "request_database_time", default=None,
+)
+
+
 class DatabaseMetrics:
     """Bounded per-process timings for pool checkout and DB transactions."""
 
     def __init__(self, window_size: int = 256) -> None:
         self._checkout_ms: Deque[float] = deque(maxlen=max(1, int(window_size)))
         self._transaction_ms: Deque[float] = deque(maxlen=max(1, int(window_size)))
+        self._sql_ms: Deque[float] = deque(maxlen=self._checkout_ms.maxlen)
+        self._pool_wait_ms: Deque[float] = deque(maxlen=self._checkout_ms.maxlen)
+        self._sql_count = self._sql_errors = self._pool_acquisitions = self._pool_timeouts = 0
         self._count = 0
         self._error_count = 0
         self._lock = threading.Lock()
@@ -109,6 +125,24 @@ class DatabaseMetrics:
             if not success:
                 self._error_count += 1
 
+    def observe_sql(self, elapsed_ms: float, success: bool) -> None:
+        with self._lock:
+            self._sql_count += 1
+            self._sql_errors += int(not success)
+            self._sql_ms.append(elapsed_ms)
+            timing = request_database_time.get()
+            if timing is not None:
+                timing.sql_ms += elapsed_ms
+
+    def observe_pool_wait(self, elapsed_ms: float, timed_out: bool) -> None:
+        with self._lock:
+            self._pool_acquisitions += 1
+            self._pool_timeouts += int(timed_out)
+            self._pool_wait_ms.append(elapsed_ms)
+            timing = request_database_time.get()
+            if timing is not None:
+                timing.pool_wait_ms += elapsed_ms
+
     def snapshot(self) -> dict:
         with self._lock:
             checkout = list(self._checkout_ms)
@@ -120,6 +154,16 @@ class DatabaseMetrics:
                 "error_rate": round(self._error_count / self._count, 6) if self._count else 0.0,
                 "pool_checkout_p50_ms": _percentile(checkout, 0.50),
                 "pool_checkout_p95_ms": _percentile(checkout, 0.95),
+                "pool_queue_samples": len(self._pool_wait_ms),
+                "pool_queue_count": self._pool_acquisitions,
+                "pool_queue_timeouts": self._pool_timeouts,
+                "pool_wait_p50_ms": _percentile(list(self._pool_wait_ms), 0.50),
+                "pool_wait_p95_ms": _percentile(list(self._pool_wait_ms), 0.95),
+                "sql_count": self._sql_count,
+                "sql_error_count": self._sql_errors,
+                "sql_samples": len(self._sql_ms),
+                "sql_p50_ms": _percentile(list(self._sql_ms), 0.50),
+                "sql_p95_ms": _percentile(list(self._sql_ms), 0.95),
                 "transaction_p50_ms": _percentile(transaction, 0.50),
                 "transaction_p95_ms": _percentile(transaction, 0.95),
                 "sample_count": len(transaction),
@@ -129,6 +173,9 @@ class DatabaseMetrics:
         with self._lock:
             self._checkout_ms.clear()
             self._transaction_ms.clear()
+            self._sql_ms.clear()
+            self._pool_wait_ms.clear()
+            self._sql_count = self._sql_errors = self._pool_acquisitions = self._pool_timeouts = 0
             self._count = 0
             self._error_count = 0
 

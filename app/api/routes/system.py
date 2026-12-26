@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from datetime import date, datetime, time as datetime_time
 from fastapi import APIRouter
 
@@ -13,15 +12,11 @@ from app.data_ingestion.realtime_lifecycle import (
     TRACKED_RAW_TRADE_DAYS,
 )
 from app.jobs.readiness import build_operational_readiness, recent_error_summaries
-from app.shared.cache import get_cache_backend
-from app.shared.db import mysql_read_conn, ping_mysql
+from app.read_models.system_panels import read_panels
+from app.shared.db import mysql_read_conn
 from app.shared.instrument_policy import STOCK_DAILY_COMPLETENESS_RATIO, STOCK_INSTRUMENT_TYPE
 
 router = APIRouter(tags=["system"])
-
-SYSTEM_STATUS_CACHE_TTL_SECONDS = 60
-SYSTEM_STATUS_CACHE_KEY = "system:status:v6"
-
 
 TASK_SCHEDULES = [
     {"task_name": "stock_basic_sync", "task_label": "股票基础信息同步", "schedule": "每天 01:30"},
@@ -56,15 +51,15 @@ TASK_SCHEDULES = [
     {"task_name": "stock_realtime_lifecycle", "task_label": "实时行情分层与保留", "schedule": "交易日 15:20"},
     {"task_name": "market_opinion_update", "task_label": "热点舆情聚合", "schedule": "交易日 09:00-15:59 每 15 分钟"},
     {"task_name": "market_opinion_lifecycle", "task_label": "舆情快照去重与保留", "schedule": "交易日 16:05"},
-    {"task_name": "sentiment_candidate_snapshot_materialize", "task_label": "舆情候选快照物化", "schedule": "交易时段约每 15 分钟；交易日 18:55"},
-    {"task_name": "sentiment_v06_postclose_refresh", "task_label": "盘中研究版收盘数据补齐", "schedule": "交易日 18:57；19:27、20:27 重验"},
+    {"task_name": "sentiment_candidate_snapshot_materialize", "task_label": "舆情候选快照物化", "schedule": "交易时段约每 15 分钟；买前 10:59、13:29、14:29；交易日 18:55"},
+    {"task_name": "sentiment_v06_postclose_refresh", "task_label": "盘中研究版收盘数据补齐", "schedule": "交易日 18:57；筹码空时 19:07 重试；19:27、20:27 重验"},
     {"task_name": "operational_read_models_refresh", "task_label": "实时榜单、首页缓存与运维读模型刷新", "schedule": "交易时段每 5 分钟；交易日 19:00"},
-    {"task_name": "automatic_strategy_observation", "task_label": "新策略五交易日配对前瞻观察", "schedule": "交易日 09:25；每个新策略仅前 5 个成功配对交易日"},
+    {"task_name": "automatic_strategy_observation", "task_label": "策略配对前瞻观察", "schedule": "交易日 09:25；按已登记的观察周期执行"},
     {"task_name": "stock_realtime_snapshot_update", "task_label": "实时行情分钟快照", "schedule": "交易日 09:00-15:59 每分钟，脚本内判断交易时段"},
     {"task_name": "portfolio_etf_quote_update", "task_label": "持仓 ETF 行情", "schedule": "交易日 09:00-15:59 每 5 分钟"},
     {"task_name": "market_fund_flow_update", "task_label": "板块资金流快照", "schedule": "交易日 09:00-15:59 每 3 分钟"},
     {"task_name": "ths_concept_hot_update", "task_label": "同花顺热点概念", "schedule": "交易日 09:00-15:59 每 30 分钟"},
-    {"task_name": "stock_realtime_moneyflow_update", "task_label": "个股实时资金流", "schedule": "交易日 09:00-15:59 每 5 分钟"},
+    {"task_name": "stock_realtime_moneyflow_update", "task_label": "个股实时资金流", "schedule": "交易日 09:00-15:59 每 5 分钟；另 10:58、13:28、14:28"},
     {"task_name": "stock_popularity_update", "task_label": "股票热度榜", "schedule": "交易日 09:00-15:59 每 5 分钟"},
     {"task_name": "factor_input_history_backfill", "task_label": "历史输入层回填", "schedule": "按需 / 后台批次"},
     {"task_name": "job_retention", "task_label": "任务与错误保留治理", "schedule": "每天 04:15"},
@@ -478,9 +473,19 @@ def _data_baseline_summary(
             )
             factor_count = int((cursor.fetchone() or {}).get("count") or 0) if factor_date else 0
 
-            cursor.execute("SELECT COUNT(*) AS total, SUM(CASE WHEN latest_price IS NOT NULL AND latest_price > 0 THEN 1 ELSE 0 END) AS valid FROM stock_realtime_snapshot WHERE code REGEXP '^(sh|sz|bj)\\.'")
+            cursor.execute(
+                """
+                SELECT COUNT(*) AS total, SUM(latest_price > 0) AS valid,
+                       MAX(quote_time) AS latest_quote_time
+                FROM stock_realtime_snapshot
+                WHERE batch_id = (
+                    SELECT batch_id FROM stock_realtime_snapshot
+                    WHERE LEFT(batch_id, 18)='realtime_snapshot_' AND received_at<=NOW(6)
+                    ORDER BY trade_date DESC, received_at DESC, batch_id DESC LIMIT 1
+                )
+                """
+            )
             realtime_row = cursor.fetchone() or {}
-            realtime_total = int(realtime_row.get("total") or 0)
             realtime_valid = int(realtime_row.get("valid") or 0)
 
             cursor.execute(
@@ -512,11 +517,12 @@ def _data_baseline_summary(
                     MAX(trade_date) AS latest_trade_date,
                     MAX(quote_time) AS latest_quote_time
                 FROM stock_realtime_moneyflow_snapshot
-                WHERE trade_date = (SELECT MAX(trade_date) FROM stock_realtime_moneyflow_snapshot)
-                  AND quote_time >= DATE_SUB(
-                      (SELECT MAX(quote_time) FROM stock_realtime_moneyflow_snapshot),
-                      INTERVAL 20 MINUTE
+                WHERE batch_id = (
+                      SELECT batch_id FROM stock_realtime_moneyflow_snapshot
+                      WHERE batch_id<>'' AND received_at<=NOW(6)
+                      ORDER BY trade_date DESC, received_at DESC, batch_id DESC LIMIT 1
                   )
+                  AND quote_time BETWEEN DATE_SUB(NOW(6), INTERVAL 20 MINUTE) AND received_at
                 """
             )
             realtime_moneyflow_row = cursor.fetchone() or {}
@@ -552,10 +558,10 @@ def _data_baseline_summary(
             {"key": "fundamental", "label": "基本面", "value": pct(fundamental_count, total_stock), "done": fundamental_count, "total": total_stock, "unit": "记录数"},
             {"key": "valuation", "label": "估值数据", "value": pct(valuation_count, total_stock), "done": valuation_count, "total": total_stock, "unit": "记录数"},
             {"key": "factor", "label": "因子输入", "value": pct(factor_count, total_stock), "done": factor_count, "total": total_stock, "unit": "记录数"},
-            {"key": "realtime", "label": "实时快照", "value": pct(realtime_valid, realtime_total), "done": realtime_valid, "total": realtime_total, "unit": "记录数"},
+            {"key": "realtime", "label": "实时快照", "value": pct(realtime_valid, total_stock), "done": realtime_valid, "total": total_stock, "unit": f"{realtime_row.get('latest_quote_time') or '-'} 单批有效价格"},
             {"key": "adjfactor", "label": "复权因子", "value": pct(adj_count, total_stock), "done": adj_count, "total": total_stock, "unit": f"{adj_date or '-'} 记录数"},
             {"key": "moneyflow", "label": "个股资金流（日频）", "value": pct(moneyflow_count, total_stock), "done": moneyflow_count, "total": total_stock, "unit": f"{moneyflow_date or '-'} 完整交易日"},
-            {"key": "moneyflow_realtime", "label": "个股资金流（实时）", "value": pct(realtime_moneyflow_valid, total_stock), "done": realtime_moneyflow_valid, "total": total_stock, "unit": f"{realtime_moneyflow_time or realtime_moneyflow_date or '-'} 报价"},
+            {"key": "moneyflow_realtime", "label": "个股资金流（实时）", "value": pct(realtime_moneyflow_valid, total_stock), "done": realtime_moneyflow_valid, "total": total_stock, "unit": f"{realtime_moneyflow_time or realtime_moneyflow_date or '-'} 采集时钟（仅诊断）"},
             {"key": "chip", "label": "筹码数据", "value": pct(chip_count, total_stock), "done": chip_count, "total": total_stock, "unit": f"{chip_date or '-'} 记录数"},
             {"key": "fundflow", "label": "板块资金流（实时）", "value": pct(fund_flow_valid, fund_flow_total), "done": fund_flow_valid, "total": fund_flow_total, "unit": f"{fund_flow_time or fund_flow_date or '-'} 报价"},
             {"key": "sentiment", "label": "情绪质量", "value": sentiment.get("avg_quality"), "done": sentiment_effective, "total": sentiment_raw, "unit": "有效新闻 / 总新闻"},
@@ -1253,47 +1259,47 @@ def _market_opinion_storage_summary() -> dict:
 
 @router.get("/system/status")
 def system_status(compact: bool = False) -> dict:
-    from app.display_cache.service import get, entry, TTLS
-    cached = entry('system')
-    if compact:
-        payload = _compact_system_payload(cached['payload'] if cached else _build_system_status(compact=True))
-    else:
-        payload = dict(get('system'))
-        cached = entry('system')
-    payload['cache'] = {
-        'hit': cached is not None,
-        'ttl_seconds': TTLS['system'],
-        'age_seconds': round(time.time() - cached['built_at'], 2) if cached else 0,
+    from app.display_cache.service import get_with_metadata
+    payload, cache = get_with_metadata("system-compact" if compact else "system")
+    return {**payload, "cache": cache}
+
+
+def _build_system_panels() -> dict:
+    latest = _latest_dates()
+    sentiment_quality = _sentiment_quality_stats()
+    return {
+        "latest": latest,
+        "sentiment_quality": sentiment_quality,
+        "data_baseline": _data_baseline_summary(latest=latest, sentiment=sentiment_quality),
+        "realtime_lifecycle": _realtime_lifecycle_summary(),
+        "market_opinion_storage": _market_opinion_storage_summary(),
     }
-    return payload
+
+
+def _build_compact_system_status() -> dict:
+    return _compact_system_payload(_build_system_status(compact=True))
 
 
 def _build_system_status(*, compact: bool = False) -> dict:
-    mysql_info = ping_mysql()
     task_runs = _latest_task_runs(compact=True) if compact else _latest_task_runs()
     readiness = build_operational_readiness()
-    latest = _latest_dates()
-    sentiment_quality = _sentiment_quality_stats()
+    mysql_info = readiness.get("database") or {}
+    panels = read_panels() if compact else None
+    if panels is None:
+        panels = {**_build_system_panels(), "panel_source": {"mode": "live"}}
     payload = {
-        "status": "ok",
+        **panels,
+        "status": "ok" if mysql_info.get("health") == "healthy" else "degraded",
         "health": {
-            "status": "ok",
-            "database": mysql_info.get("db"),
+            "status": "ok" if mysql_info.get("health") == "healthy" else "degraded",
+            "database": mysql_info.get("database"),
             "version": mysql_info.get("version"),
         },
-        "latest": latest,
-        "sentiment_quality": sentiment_quality,
-        "data_baseline": _data_baseline_summary(
-            latest=latest,
-            sentiment=sentiment_quality,
-        ),
         "data_quality": _data_quality_status(task_runs),
         "scheduled_tasks": _scheduled_tasks(),
         "task_runs": task_runs,
         "readiness": readiness,
         "job_error_summary": recent_error_summaries(),
-        "realtime_lifecycle": _realtime_lifecycle_summary(),
-        "market_opinion_storage": _market_opinion_storage_summary(),
         "retention_policy": {
             "task_run_log_detail_days": 90,
             "selection_task_days": 90,

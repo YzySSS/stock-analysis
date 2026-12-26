@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 from app.shared.market_clock import SHANGHAI_TZ, to_shanghai_wall_clock
+from app.stock_selection.source_windows import QUOTE_TTL_SECONDS
 
 
 def _time(value) -> datetime | None:
@@ -13,8 +14,46 @@ def _time(value) -> datetime | None:
         return None
     try:
         return to_shanghai_wall_clock(datetime.fromisoformat(str(value)))
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
+
+
+def _market_status(item, freshness, decision, now, state):
+    """Separate evidence available at decision from what can still be confirmed now."""
+    quality = item.get("input_quality") or (item.get("explain") or {}).get("input_quality") or {}
+    if not isinstance(quality, dict):
+        quality = {}
+    quote = _time(quality.get("quote_time"))
+    flow = _time(quality.get("moneyflow_source_time"))
+    reasons = list(quality.get("reasons") or [])
+    if state != "within_window":
+        reasons.append("window_" + state)
+    if not (time(9, 30) <= now.time() <= time(11, 30) or time(13) <= now.time() < time(14, 57)):
+        reasons.append("outside_continuous_session")
+    if (freshness.get("decision_clock_mode") != "intraday"
+            or freshness.get("status") not in ("fresh", "ready", "current")):
+        reasons.append("not_intraday")
+    try:
+        covered = .98 <= float(freshness.get("coverage_ratio")) <= 1
+    except (TypeError, ValueError):
+        covered = False
+    if not covered:
+        reasons.append("coverage_unverified")
+    if (quality.get("moneyflow_grade") != "A" or quality.get("strict_market_confirmed") is not True
+            or not quality.get("quote_batch_id") or not quality.get("moneyflow_batch_id")):
+        reasons.append("market_evidence_unverified")
+    for label, stamp in (("quote", quote), ("moneyflow", flow)):
+        if (not decision or not stamp or not stamp <= decision <= now
+                or not now.date() == stamp.date() == decision.date()
+                or (now - stamp).total_seconds() > QUOTE_TTL_SECONDS):
+            reasons.append(label + "_unavailable_or_stale")
+    return {
+        "input_quality": quality,
+        "market_inputs_current": not reasons,
+        "market_input_blocks": list(dict.fromkeys(reasons)),
+        "quote_age_seconds": int((now - quote).total_seconds()) if quote and quote <= now else None,
+        "moneyflow_age_seconds": int((now - flow).total_seconds()) if flow and flow <= now else None,
+    }
 
 
 def project_visibility(result: dict, now: datetime | None = None) -> dict:
@@ -42,11 +81,24 @@ def project_visibility(result: dict, now: datetime | None = None) -> dict:
         else:
             state = "within_window"
         item["window_status"] = state
+        item.update(_market_status(item, freshness, decision, now, state))
+        # Use exactly the save path's time/price rules. Do not present the
+        # previous close as today's decision reference when the quote is missing.
+        try:
+            price = _pin_price({**item, "decision_as_of": decision or item.get("decision_as_of")}, freshness)
+            item["decision_price"] = {k: price[k] for k in (
+                "selected_price", "selected_price_type", "selected_price_trade_date", "selected_price_quote_time"
+            )}
+        except (TypeError, ValueError, OverflowError):
+            item["decision_price"] = None
+            item["market_inputs_current"] = False
+            item["market_input_blocks"].append("invalid_decision_price")
         item["remaining_seconds"] = max(0, int((deadline - now).total_seconds())) if deadline else None
         # Historical scores and "conditions_met" describe the original research decision only.
         item["current_signal_grade"] = "watch"
         item["observation_only"] = True
         items.append(item)
+    freshness["market_inputs_current_count"] = sum(x["market_inputs_current"] for x in items)
     return {**result, "results": items, "data_freshness": freshness}
 
 

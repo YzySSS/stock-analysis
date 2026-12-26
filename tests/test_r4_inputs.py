@@ -9,10 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.backtest.r4_inputs import project_inputs
+from app.backtest.r4_inputs import project_inputs, projection_diagnostics
 from app.backtest.sentiment_evidence import EvidenceArchive, archiving_materializer
 from app.backtest.sentiment_replay import digest
-from app.data_ingestion.news_history import NewsHistoryArchive, capture_news
+from app.data_ingestion.news_history import NewsHistoryArchive, capture_news, live_receipts
 from app.stock_selection.repository import SelectionRepository
 from app.strategies.active.sentiment_shadow import input_blocks, price_path
 from app.stock_selection.sentiment_v06_intraday import summarize_intraday_path
@@ -83,6 +83,71 @@ class R4InputsTests(unittest.TestCase):
         self.assertNotIn("news_clock", input_blocks(result, DECISION))
         self.assertIn("realtime_mf_clock_or_batch", input_blocks(result, DECISION))
         self.assertEqual(self.inputs.load("inputs", digest([self.row]))["rows"], [self.row])
+
+    def test_new_receipt_chain_no_substitution_or_dropped_revision(self):
+        archive_key = self.live()
+        receipt = dict(sha256=archive_key, status="sealed", rows=1, provider="newsnow.cls", sealed_at=SEALED)
+        task = dict(run_id="news_daily", as_of=AS_OF, status="success", sources=["cls"],
+                    summary_published=True, news_history_archive=live_receipts([receipt]))
+        cursor = FakeCursor(fetchall_values=[[dict(run_id=task["run_id"], metadata_json=json.dumps(task))]])
+        repo = SelectionRepository(connection_factory=connection_factory(cursor), replay_evidence=self.pit)
+        repo.capture_news_runs(DECISION)
+        key = self.seal()
+        def project(**kwargs):
+            return project_inputs(self.inputs, key, news_archive=self.news,
+                                  expected_pit_sha256=digest({"inputs": key, "pit_v1": self.pit}), **kwargs)[0]
+        self.assertEqual(project(news_receipts=[task])["opinion_stock_news"][0]["news_archive_sha256"], archive_key)
+        for invalid in (dict(news_keys=[archive_key]), dict(news_receipts=[]), dict(news_receipts=[task, task]),
+                        dict(news_receipts=[dict(task, as_of=SOURCE)]), dict(news_receipts=[dict(task, status="failed")])):
+            with self.assertRaises(ValueError):
+                project(**invalid)
+
+    def test_operator_audit_requires_independent_manifest_read_view_and_publication(self):
+        from scripts import audit_intraday_evidence as cli
+        news = dict(run_id="news", as_of=AS_OF, status="success", sources=["cls"],
+                    summary_published=True, news_history_archive=live_receipts([dict(
+                        sha256=self.live(), status="sealed", rows=1, provider="newsnow.cls", sealed_at=SEALED)]))
+        self.pit["news_runs"] = dict(status="complete", scope="same_day_visible_summaries",
+                                     receipts={"news": digest(news)})
+        key = self.inputs.put("inputs", dict(rows=[self.row], source_manifest_ids=[1],
+                              decision_as_of=str(DECISION), pit_v1=self.pit))["sha256"]
+        task = dict(snapshot_id="s", strategy_id="a_share_sentiment_v06", strategy_version="0.6.0",
+                    decision_as_of=str(DECISION), published_at="2026-12-14 13:32:20", status="success",
+                    clock_mode="intraday")
+        sources = [dict(id=i, dataset_name=name, source_event_time_max=SOURCE, received_at=OBSERVED,
+                        status="published", quality_status="passed", payload_hash=key)
+                   for i, name in enumerate(("daily_kline", "sentiment_selection_input"), 1)]
+        manifest = dict(task, status="ready", strategy_config_hash="c", implementation_hash="i",
+                        quality_status="passed", candidate_count=0, coverage_ratio=.99,
+                        metadata_json={"input_read_view_hash": key}, source_manifest_ids_json=[1, 2])
+        snapshot = self.inputs.put("snapshot", dict(manifest=manifest, candidates=[], sources=sources))
+        task["evidence_archive"] = dict(status="sealed", events=[
+            dict(status="sealed", stage="inputs", sha256=key, pit_sha256=digest({"inputs": key, "pit_v1": self.pit})),
+            dict(status="sealed", stage="snapshot", sha256=snapshot["sha256"], snapshot_id="s")])
+        with patch.object(cli, "_read_tasks", side_effect=[[task], [news], [task]]), \
+                patch.object(cli, "EvidenceArchive", return_value=self.inputs), \
+                patch.object(cli, "NewsHistoryArchive", return_value=self.news):
+            result = cli.inspect_run("example")
+            self.assertEqual(result["stock_news_bound"], 1)
+            self.assertNotIn(CODE, json.dumps(result))
+            task["published_at"] = task["decision_as_of"]
+            with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                cli.inspect_run("example")
+
+    def test_projection_diagnostics_separates_truncation_and_rejects_mixed_windows(self):
+        row = self.project(self.live())
+        row["candidate_lanes"] = ["direct_catalyst"]
+        other = dict(row, code="sz.000002", minute_rows=[], opinion_stock_news=[],
+                     intraday_path={"data_status": "not_loaded_candidate_cap"})
+        stats = projection_diagnostics([row, other])
+        self.assertEqual((stats["mapped"], stats["planned_minute_load"], stats["truncated"]), (2, 1, 1))
+        self.assertEqual(stats["complete_minutes"], 1)
+        self.assertEqual(stats["moneyflow_rows"]["D"], 2)
+        self.assertEqual(stats["stock_news_bound"], 1)
+        self.assertEqual(stats["common_pass"], 0)
+        for invalid in (row, dict(other, decision_as_of=SOURCE)):
+            with self.assertRaisesRegex(ValueError, "single decision"):
+                projection_diagnostics([row, invalid])
 
     def test_missing_date_only_future_ambiguous_backfill_or_late_not_repaired(self):
         for key in (self.live(source=None), self.live(source="2026-12-14"),

@@ -15,6 +15,11 @@ class TaskRunLogger(BaseTaskRunLogger):
             return
         try:
             from app.display_cache.service import invalidate
-            invalidate('market', 'dataset', 'system')
+            if task_name == 'operational_read_models_refresh':
+                # This job only writes projections. The dashboard it just
+                # prewarmed is not invalidated by logging the completion.
+                invalidate('system')
+            else:
+                invalidate('market', 'dataset', 'system')
         except Exception:
             logger.warning('post-commit display invalidation unavailable task=%s', task_name)

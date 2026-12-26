@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -22,6 +22,7 @@ from app.stock_selection.dataset_scope import (
 from app.stock_selection.paired_candidate_rows import PairedCandidateRows
 from app.stock_selection.repository import SelectionRepository
 from app.shared.market_clock import to_shanghai_wall_clock
+from app.stock_selection.input_quality import input_gate
 from app.stock_selection.source_windows import (
     daily_valid_sql,
     QUOTE_TTL_SECONDS,
@@ -364,6 +365,22 @@ class MySQLSentimentSnapshotInputRepository:
                 def register_read_view(
                     candidates: Sequence[Mapping[str, Any]],
                 ) -> SourceDatasetBatch:
+                    if replay_evidence is not None:
+                        # This is the entire audited universe, not just recalled,
+                        # minute-loaded or selected names. Never treat sector
+                        # hints as a constituent list for a thematic index.
+                        stock = next(batch for batch in audit.datasets if batch.dataset_name == "stock_basic")
+                        replay_evidence["industry_scope"] = {
+                            "source": "stock_basic", "available_at": stock.received_at,
+                            "manifest_id": stock.manifest_id,
+                            "eligible_code_prefixes": stock.metadata.get("eligible_code_prefixes"),
+                            "expected_count": stock.expected_entities,
+                            "universe_hash": _sha256(sorted(row["code"] for row in candidates)),
+                        }
+                        try:
+                            prepared.selection_repository.capture_news_runs(decision_as_of)
+                        except Exception as exc:
+                            replay_evidence["news_runs"] = {"status": "unavailable", "error": type(exc).__name__}
                     return self._register_selection_read_view(
                         conn, audit, candidates, replay_evidence=replay_evidence
                     )
@@ -1364,6 +1381,21 @@ class SentimentSnapshotMaterializationService:
             factor_evaluation_repository or StrategyFactorEvaluationRepository()
         )
 
+    def bind_schedule(self, *, batch_id: str, earliest: datetime, deadline: datetime) -> None:
+        """One service per invocation. The probe cannot select an older input view."""
+        if not batch_id or earliest >= deadline:
+            raise ValueError("missing scheduled input or invalid publication window")
+        self._scheduled_quote = (batch_id, earliest, deadline)
+        self.snapshot_repository.publication_deadline = deadline
+
+    def _check_schedule(self, audit: MaterializationInputAudit) -> None:
+        bound = getattr(self, "_scheduled_quote", None)
+        if bound:
+            batch_id, earliest, deadline = bound
+            if (not earliest <= audit.decision_as_of < deadline or audit.clock_mode != "intraday"
+                    or self._decision_realtime_batch_ids(audit.datasets) != [batch_id]):
+                raise SentimentSnapshotMaterializationError("scheduled quote batch or decision window changed")
+
     @staticmethod
     def _dynamic_source_batches(
         datasets: Sequence[SourceDatasetBatch],
@@ -1552,6 +1584,7 @@ class SentimentSnapshotMaterializationService:
             minimum_coverage_ratio=minimum_coverage,
         ) as prepared:
             audit = prepared.audit
+            self._check_schedule(audit)
             base_batches = tuple(audit.datasets)
             if not audit.passed:
                 # Persist failed source manifests for diagnosis, but never stage
@@ -1595,6 +1628,8 @@ class SentimentSnapshotMaterializationService:
                 datasets=base_batches,
             )
             bundle = {**bundle, "candidates": input_candidates}
+            if strategy_id == "a_share_sentiment_v06":
+                input_metadata["minute_diagnostics"] = bundle.get("sentiment_v06_intraday_diagnostics") or {}
             unique_codes = {
                 str(item.get("code") or "").strip()
                 for item in input_candidates
@@ -1615,6 +1650,8 @@ class SentimentSnapshotMaterializationService:
             candidate_rows = self._snapshot_candidates(
                 results,
                 audit.source_lineage,
+                audited_inputs=input_candidates,
+                audit=audit,
                 strategy_id=strategy_id,
                 history_connection_factory=prepared.read_connection_factory,
             )
@@ -1694,6 +1731,8 @@ class SentimentSnapshotMaterializationService:
             )
 
         payload = self._result_payload(published, audit, len(candidate_rows))
+        if strategy_id == "a_share_sentiment_v06":
+            payload["minute_diagnostics"] = input_metadata["minute_diagnostics"]
         if published.status == "ready":
             payload["factor_research_snapshot"] = self._persist_factor_trace(
                 published_snapshot_id=published.snapshot_id,
@@ -1771,6 +1810,7 @@ class SentimentSnapshotMaterializationService:
             minimum_coverage_ratio=minimum_coverage,
         ) as prepared:
             audit = prepared.audit
+            self._check_schedule(audit)
             if observation_window and not (
                 observation_window[0] <= audit.decision_as_of < observation_window[1]
             ):
@@ -1831,44 +1871,50 @@ class SentimentSnapshotMaterializationService:
                 }
             )
             run_payloads: dict[str, Any] = {}
-            for output in outputs:
-                strategy_audit = self._audit_for_strategy(
-                    audit,
-                    output["strategy_meta"],
-                    [*base_batches, output["read_view"]],
-                )
-                published = self._publish_strategy_output(
-                    output=output,
-                    audit=strategy_audit,
-                    extra_metadata={
-                        "dual_run": True,
-                        "paired_run": True,
-                        "dual_input_hash": common_input_hash,
-                        "paired_input_hash": common_input_hash,
-                        "dual_strategy_ids": list(strategy_ids),
-                        "paired_strategy_ids": list(strategy_ids),
-                    },
-                )
-                run_payloads[str(output["strategy_meta"]["id"])] = self._result_payload(
-                    published,
-                    strategy_audit,
-                    len(output["candidate_rows"]),
-                )
-                if published.status == "ready":
-                    factor_trace_queue.append(
-                        {
-                            "published_snapshot_id": published.snapshot_id,
-                            "selector": output["selector"],
-                            "audit": strategy_audit,
-                            "strategy_meta": output["strategy_meta"],
-                            "strategy_config_hash": output["strategy_config_hash"],
-                            "source_lineage": strategy_audit.source_lineage,
-                            "metadata": {
-                                "paired_run": True,
-                                "paired_input_hash": common_input_hash,
-                            },
-                        }
+            repo = self.snapshot_repository
+            transaction = (
+                repo.atomic_pair(deadline=observation_window[1] if observation_window else None)
+                if isinstance(repo, SentimentCandidateSnapshotRepository) else nullcontext(repo)
+            )
+            with transaction as writer:
+                for output in outputs:
+                    strategy_audit = self._audit_for_strategy(
+                        audit,
+                        output["strategy_meta"],
+                        [*base_batches, output["read_view"]],
                     )
+                    published = self._publish_strategy_output(
+                        output=output, repository=writer,
+                        audit=strategy_audit,
+                        extra_metadata={
+                            "dual_run": True,
+                            "paired_run": True,
+                            "dual_input_hash": common_input_hash,
+                            "paired_input_hash": common_input_hash,
+                            "dual_strategy_ids": list(strategy_ids),
+                            "paired_strategy_ids": list(strategy_ids),
+                        },
+                    )
+                    run_payloads[str(output["strategy_meta"]["id"])] = self._result_payload(
+                        published,
+                        strategy_audit,
+                        len(output["candidate_rows"]),
+                    )
+                    if published.status == "ready":
+                        factor_trace_queue.append(
+                            {
+                                "published_snapshot_id": published.snapshot_id,
+                                "selector": output["selector"],
+                                "audit": strategy_audit,
+                                "strategy_meta": output["strategy_meta"],
+                                "strategy_config_hash": output["strategy_config_hash"],
+                                "source_lineage": strategy_audit.source_lineage,
+                                "metadata": {
+                                    "paired_run": True,
+                                    "paired_input_hash": common_input_hash,
+                                },
+                            }
+                        )
 
         for item in factor_trace_queue:
             strategy_key = str(item["strategy_meta"]["id"])
@@ -1959,6 +2005,8 @@ class SentimentSnapshotMaterializationService:
         candidate_rows = self._snapshot_candidates(
             results,
             source_lineage,
+            audited_inputs=input_candidates,
+            audit=audit,
             strategy_id=strategy_id,
             history_connection_factory=prepared.read_connection_factory,
         )
@@ -2047,6 +2095,7 @@ class SentimentSnapshotMaterializationService:
         *,
         output: Mapping[str, Any],
         audit: MaterializationInputAudit,
+        repository: SentimentCandidateSnapshotRepository,
         extra_metadata: Mapping[str, Any] | None = None,
     ) -> SnapshotStageResult:
         strategy_meta = output["strategy_meta"]
@@ -2085,7 +2134,7 @@ class SentimentSnapshotMaterializationService:
             **dict(output.get("input_metadata") or {}),
             **dict(extra_metadata or {}),
         }
-        return self.snapshot_repository.stage_and_publish(
+        return repository.stage_and_publish(
             snapshot_id=snapshot_id,
             strategy_id=strategy_id,
             strategy_version=str(strategy_meta.get("version") or ""),
@@ -2137,9 +2186,12 @@ class SentimentSnapshotMaterializationService:
         source_lineage: Sequence[Mapping[str, Any]],
         *,
         strategy_id: str,
+        audited_inputs: Sequence[Mapping[str, Any]] = (),
+        audit: MaterializationInputAudit | None = None,
         history_connection_factory: ConnectionFactory | None = None,
     ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
+        inputs = {row.get("code"): row for row in audited_inputs}
         for index, raw in enumerate(results, start=1):
             item = dict(raw)
             explain = (
@@ -2179,6 +2231,11 @@ class SentimentSnapshotMaterializationService:
                         or explain_raw_metrics.get("industry")
                     ),
                     "candidate_state": "eligible",
+                    "input_quality": input_gate(
+                        inputs.get(item.get("code"), {}),
+                        audit.decision_as_of if audit else None,
+                        datasets=audit.datasets if audit else (),
+                    ),
                     "eligibility_reason": grade_reason,
                     "is_selected": True,
                     "is_tradable": grade == "tradable",

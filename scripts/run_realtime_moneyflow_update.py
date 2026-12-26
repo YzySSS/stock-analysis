@@ -2,27 +2,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.stock_selection.source_windows import COLLECTION_TTL_MINUTES
+from app.stock_selection.source_windows import COLLECTION_TTL_MINUTES, QUOTE_TTL_SECONDS
 from app.shared.mysql_lock import acquire_mysql_advisory_lock, release_mysql_advisory_lock
 from app.display_cache.events import TaskRunLogger
 from app.data_ingestion.providers.adapters.local import FLOW as SOURCE
 from app.data_ingestion.providers.adapters.ths import check_flow_batch
 from app.data_ingestion.providers.deadline import fetch_deadline
-from app.data_ingestion.providers.paging import fetch_code_frame
+from app.data_ingestion.providers.paging import FeedFailure, fetch_code_frame
+from app.data_ingestion.providers.moneyflow_bridge import check_verified, load_moneyflow
 from app.data_ingestion.providers.publication import (
     CommitUnconfirmed, CoverageError, fenced_upsert, publication, require_owner,
 )
-from app.data_ingestion.providers.executor import failure_reason
 from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
 
 TASK_NAME = "stock_realtime_moneyflow_update"
@@ -62,7 +64,7 @@ def _fetch_frame(progress=None):
         with fetch_deadline(FETCH_BUDGET_SECONDS, SOURCE):
             df = fetch_code_frame(progress)
     except Exception as exc:
-        raise RuntimeError(f"realtime moneyflow source unavailable: {failure_reason(exc)}") from None
+        raise FeedFailure("realtime moneyflow", exc, progress) from None
     received_at = datetime.now()
     if df is None or getattr(df, "empty", False):
         raise RuntimeError("realtime moneyflow source returned an empty response")
@@ -83,8 +85,12 @@ def convert_rows(df, now: datetime, received_at: datetime) -> list[RealtimeMoney
 
 
 def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id: str, lock_owner=None,
-              standard: bool = False) -> dict:
-    check_flow_batch(rows, batch_id)
+              standard: bool = False, source: str = SOURCE) -> dict:
+    verified = source != SOURCE
+    if verified:
+        check_verified(rows, batch_id, source)
+    else:
+        check_flow_batch(rows, batch_id)
     require_owner(lock_owner, LOCK_NAME)
     current_trade_date = rows[0].trade_date
     if any(r.net_amount is None or r.amount is None or r.amount < 0 for r in rows):
@@ -104,7 +110,7 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id
             r.outflow_amount,
             r.net_amount,
             r.amount,
-            SOURCE,
+            source,
             SOURCE_UNIT,
             batch_id,
             r.received_at,
@@ -127,7 +133,7 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id
             r.outflow_amount,
             r.net_amount,
             r.amount,
-            SOURCE,
+            source,
             SOURCE_UNIT,
             batch_id,
             r.received_at,
@@ -156,12 +162,14 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id
         snapshot=False,
     )
     cutoff = (date.today() - timedelta(days=max(retention_days - 1, 0))).isoformat()
-    guard = dict(stamp=rows[0].quote_time, receipt=rows[0].received_at,
-                 ttl=timedelta(minutes=COLLECTION_TTL_MINUTES), moneyflow=True)
+    ttl = timedelta(seconds=QUOTE_TTL_SECONDS) if verified else timedelta(minutes=COLLECTION_TTL_MINUTES)
+    guard = dict(stamp=rows[0].quote_time, receipt=rows[0].received_at, ttl=ttl, moneyflow=True)
     audit = {}
-    clocks = dict.fromkeys((r.code for r in rows), datetime.fromisoformat(rows[0].quote_time))
+    collected = datetime.fromisoformat(rows[0].quote_time)
+    clocks = {r.code: r.provider_observed_at if verified else collected for r in rows}
     with publication(lock_owner, LOCK_NAME, clocks=clocks, batch_id=batch_id, audit=audit,
-                     standard=standard, **guard) as cursor:
+                     standard=verified or standard, restrict_universe=verified,
+                     verified_flow=verified, **guard) as cursor:
         cursor.executemany(snapshot_sql, values)
         snapshot_rows = cursor.rowcount
         cursor.execute("DELETE FROM stock_realtime_moneyflow_snapshot WHERE trade_date < %s", (current_trade_date,))
@@ -201,22 +209,41 @@ def main() -> None:
     audit = None
     db_result = None
     progress = {"budget_seconds": FETCH_BUDGET_SECONDS}
+    stage = "startup"
     try:
         logger.start(TASK_NAME, run_id, {"retention_days": args.retention_days})
         mode = routing("moneyflow")
+        filename = os.getenv("REALTIME_MONEYFLOW_FILE", "").strip()
+        provider = os.getenv("REALTIME_MONEYFLOW_PROVIDER", "").strip()
+        if bool(filename) != bool(provider):
+            raise ValueError("both authorized moneyflow settings are required")
+        stage = "fetch"
         requested_at = datetime.now()
         fetch_started = time.monotonic()
+        source, batch_id = SOURCE, run_id
         try:
-            df, received_at = _fetch_frame(progress)
+            if filename:
+                rows, audit = load_moneyflow(filename, provider, now=requested_at, storage_type=RealtimeMoneyflowRow)
+                source, batch_id = audit["provider"], audit["batch_id"]
+            else:
+                df, received_at = _fetch_frame(progress)
         finally:
             progress["elapsed_seconds"] = round(time.monotonic() - fetch_started, 3)
-        rows, audit = route_frame(
-            provider=SOURCE, batch_id=run_id, frame=df, mode=mode,
-            requested_at=requested_at, received_at=received_at, storage_type=RealtimeMoneyflowRow,
-            legacy_rows=None,
-        )
-        db_result = save_rows(rows, retention_days=args.retention_days, batch_id=run_id, lock_owner=lock_handle,
-                              standard=mode == "standard")
+        if not filename:
+            stage = "normalize"
+            started_stage = time.monotonic()
+            rows, audit = route_frame(
+                provider=SOURCE, batch_id=run_id, frame=df, mode=mode,
+                requested_at=requested_at, received_at=received_at, storage_type=RealtimeMoneyflowRow,
+                legacy_rows=None,
+            )
+            progress["normalize_seconds"] = round(time.monotonic() - started_stage, 3)
+        stage = "publish"
+        started_stage = time.monotonic()
+        db_result = save_rows(rows, retention_days=args.retention_days, batch_id=batch_id, lock_owner=lock_handle,
+                              standard=mode == "standard", source=source)
+        progress["publish_seconds"] = round(time.monotonic() - started_stage, 3)
+        stage = "finish"
         elapsed = round(time.time() - started, 2)
         payload = {
             "run_id": run_id,
@@ -227,7 +254,18 @@ def main() -> None:
             "latest_quote_time": max((row.quote_time for row in rows), default=None),
             "quote_time_basis": "collector_request_time",
             "received_at": rows[0].received_at.isoformat(),
-            "provider_time_verified": False,
+            "provider": source,
+            "batch_id": batch_id,
+            "provider_time_verified": db_result["publication_audit"]["provider_time_verified"],
+            "strict_confirmation": False,  # only the decision-time verifier may confirm a candidate
+            "flow_reconciliation": {
+                "comparable": sum(r.inflow_amount is not None and r.outflow_amount is not None for r in rows),
+                "difference_ge_cent": sum(
+                    r.inflow_amount is not None and r.outflow_amount is not None
+                    and abs(Decimal(str(r.net_amount)) - Decimal(str(r.inflow_amount))
+                            + Decimal(str(r.outflow_amount))) >= Decimal("0.01") for r in rows
+                ),
+            },
             "source_audit": audit,
             "transport": progress,
             **db_result,
@@ -237,6 +275,8 @@ def main() -> None:
     except Exception as exc:
         payload = {"run_id": run_id, "status": "failed", "error_type": type(exc).__name__, "error": str(exc)[:500]}
         payload["transport"] = progress
+        payload["failure_stage"] = stage
+        payload["elapsed_seconds"] = round(time.time() - started, 2)
         payload["published"] = None if isinstance(exc, CommitUnconfirmed) else db_result is not None
         if isinstance(exc, CoverageError):
             payload["publication_audit"] = exc.audit

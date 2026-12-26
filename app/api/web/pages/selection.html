@@ -13,7 +13,7 @@
 <link href="/static/css/pages.css?v=20260819marketalert1" rel="stylesheet"/>
 <link href="/static/css/brand.css?v=20260729brand1" rel="stylesheet"/>
 <meta content="#0B1018" name="theme-color"/>
-<link href="/static/css/dark-design.css?v=20261113fidelity3&amp;selection=20261113daily1" rel="stylesheet"/>
+<link href="/static/css/dark-design.css?v=20261113fidelity3&amp;selection=20261113daily1-20261226" rel="stylesheet"/>
 </head>
 <body data-page="selection" data-ui="dark-v1">
 <div class="app-shell dashboard-shell">
@@ -111,10 +111,12 @@
 <button class="btn btn-primary run-main-btn" id="selection-run-submit" type="submit">
 <span class="run-btn-idle-icon"><svg aria-hidden="true" class="ui-icon" viewBox="0 0 24 24"><path d="m8 4 12 8-12 8Z"></path></svg></span>
 <span aria-hidden="true" class="run-btn-spinner"></span>
-<span class="run-btn-label">运行选股</span>
+<span class="run-btn-label">买前重算</span>
 </button>
+<button class="btn btn-secondary" id="selection-view-published" type="submit"><span class="run-btn-label">读取已发布快照</span></button>
 <button class="btn btn-secondary" id="refresh-strategies" type="button">刷新策略</button>
 </div>
+<p class="muted">重算仅支持全市场，使用服务器已有输入，不主动抓取行情。评级为决策时记录，仅供研究；时间、资金或证据不足时不能确认。</p>
 </form>
 </article>
 <article class="card strategy-console-card selection-strategy-panel">
@@ -248,6 +250,6 @@
 <footer class="workspace-footer"><span>股票分析台 · 研究工作台</span><span>独立研究，辅助决策 · 不自动交易</span></footer></main>
 </div>
 <script src="/static/js/common.js?v=20261114readbatch1b"></script>
-<script src="/static/js/selection.js?v=20260915sentimentv06&amp;ui=20261113fidelity2&amp;daily=20261113daily1-20261114readbatch1-20261204data"></script>
+<script src="/static/js/selection.js?v=20260915sentimentv06&amp;ui=20261113fidelity2&amp;daily=20261113daily1-20261114readbatch1-20261204data&amp;research=20261226"></script>
 </body>
 </html>

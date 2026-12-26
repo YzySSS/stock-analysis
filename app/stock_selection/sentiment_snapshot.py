@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -53,6 +53,7 @@ LINEAGE_FIELDS = ("provider", "batch_id", "source_time", "received_at")
 LATEST_SNAPSHOT_CACHE_TTL_SECONDS = 86_400
 SELECTION_CONTRACT_ENVELOPE_KEY = "_selection_contract"
 SELECTION_CONTRACT_FIELDS = (
+    "input_quality",
     "signal_grade",
     "validation_status",
     "score_breakdown",
@@ -387,6 +388,7 @@ class SentimentCandidateSnapshotRepository:
         cache_backend: CacheBackend | None = None,
         read_connection_factory: ConnectionFactory | None = None,
         publication_owner: tuple[str, str] | None = None,
+        publication_deadline: datetime | None = None,
     ) -> None:
         self._connection_factory = connection_factory or mysql_conn
         self._read_connection_factory = (
@@ -394,6 +396,28 @@ class SentimentCandidateSnapshotRepository:
         )
         self._cache_backend = cache_backend
         self._publication_owner = publication_owner
+        self.publication_deadline = publication_deadline
+        self._pending_pointers: list[dict[str, Any]] | None = None
+
+    @contextmanager
+    def atomic_pair(self, deadline: datetime | None = None):
+        """Stage and promote both legs on one connection; cache only after commit."""
+        if self._publication_owner or self._pending_pointers is not None:
+            raise SnapshotNotPublishableError("paired publication requires a standalone repository")
+        with self._connect() as connection:
+            # Stage writes do not fetch rows; the promoting SELECTs require dicts.
+            unit = SentimentCandidateSnapshotRepository(
+                connection_factory=lambda **_: nullcontext(connection),
+                publication_deadline=deadline or self.publication_deadline,
+            )
+            pending = unit._pending_pointers = []
+            yield unit
+            if len(pending) != 2 or len({r["strategy_id"] for r in pending}) != 2:
+                raise SnapshotNotPublishableError("incomplete paired publication")
+            if unit.publication_deadline and _local_now_naive() >= unit.publication_deadline:
+                raise SnapshotNotPublishableError("paired publication missed deadline")
+        for pointer in pending:
+            self._write_latest_pointer(pointer["strategy_id"], pointer)
 
     def _connect(self, *, dict_cursor: bool = True):
         return self._connection_factory(dict_cursor=dict_cursor)
@@ -679,6 +703,8 @@ class SentimentCandidateSnapshotRepository:
                 )
                 previous = cursor.fetchone() or {}
                 published_at = _local_now_naive()
+                if self.publication_deadline is not None and published_at >= self.publication_deadline:
+                    raise SnapshotNotPublishableError("snapshot missed its scheduled publication deadline")
                 floor = manifest["generated_at"] if "clock_v1" in metadata else manifest["decision_as_of"]
                 if published_at < _as_datetime(floor, field_name="publication_floor"):
                     raise SnapshotNotPublishableError("publication clock precedes decision or generation")
@@ -718,7 +744,9 @@ class SentimentCandidateSnapshotRepository:
                     "coverage_ratio": validation.coverage_ratio,
                 }
 
-        if cache_payload is not None:
+        if cache_payload is not None and self._pending_pointers is not None:
+            self._pending_pointers.append(cache_payload)
+        elif cache_payload is not None:
             self._write_latest_pointer(str(cache_payload["strategy_id"]), cache_payload)
         return SnapshotStageResult(snapshot_id, "ready", "passed", validation, published_at)
 

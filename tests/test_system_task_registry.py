@@ -50,13 +50,19 @@ class SystemTaskRegistryTests(unittest.TestCase):
         self.assertIn('"$TECHNICAL_FEATURE_JOB"', source)
         self.assertIn("materialize_sentiment_candidate_snapshot.py", source)
         self.assertIn("materialize_sentiment_candidate_snapshot.py --dual-run", source)
+        self.assertEqual(source.count("refresh_sentiment_v06_postclose.py --retry-missing-chip"), 1)
         self.assertIn("sentiment_candidate_snapshot_materialize.log", source)
         self.assertIn('"$SENTIMENT_SNAPSHOT_JOB"', source)
         dual = source.split('SENTIMENT_SNAPSHOT_JOB="', 1)[1].split('"', 1)[0]
         self.assertEqual(
             [tuple(line.split()[:2]) for line in dual.splitlines() if "--dual-run" in line],
-            [("7,22,37,52", "9,10,13,14"), ("7,22", "11"), ("2", "15")],
+            [("7,22,37,52", "9,10,13,14"), ("7,22", "11"), ("2", "15"),
+             ("59", "10"), ("29", "13,14")],
         )
+        self.assertEqual(dual.count("--wait-ready prebuy"), 2)
+        self.assertEqual(dual.count("--wait-ready intraday"), 3)
+        self.assertIn("58 10 * * 1-5", source)
+        self.assertIn("28 13,14 * * 1-5", source)
         self.assertIn('SENTIMENT_V06_SNAPSHOT_JOB="32 9 * * 1-5', source)
         self.assertIn("--strategy-id a_share_sentiment_v06 --allow-shadow", source)
         self.assertIn("sentiment_candidate_snapshot_v06.log", source)

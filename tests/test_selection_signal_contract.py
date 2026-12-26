@@ -75,6 +75,48 @@ class SignalContractTests(unittest.TestCase):
             self.assertTrue(output["results"][0]["observation_only"])
         self.assertNotIn("window_status", self.stock)
 
+    def test_display_and_save_agree_and_strict_inputs_expire_before_signal(self):
+        self.fresh["coverage_ratio"] = .98
+        self.fresh["status"] = "fresh"
+        self.stock["input_quality"] = dict(quote_time="2026-12-14 10:59:00",
+            moneyflow_source_time="2026-12-14 10:59:00", moneyflow_grade="A", strict_market_confirmed=True,
+            quote_batch_id="q", moneyflow_batch_id="m")
+        def read(seconds):
+            return project_visibility(self.result, datetime(2026, 12, 14, 11, 2, seconds))["results"][0]
+        self.assertTrue(read(0)["market_inputs_current"])
+        self.assertFalse(read(1)["market_inputs_current"])
+        self.assertTrue(read(0)["observation_only"])
+        self.assertEqual(read(0)["decision_price"]["selected_price"], self.save()[0]["selected_price"])
+        self.stock["input_quality"]["moneyflow_grade"] = "B"
+        self.assertFalse(read(0)["market_inputs_current"])
+        self.stock.pop("valid_until")
+        self.assertEqual(read(0)["window_status"], "unknown")
+        self.stock.pop("explain")
+        self.assertIsNone(read(0)["decision_price"])
+
+    def test_recent_quotes_do_not_extend_session_into_lunch_or_close(self):
+        for hour, minute in ((11, 31), (14, 57)):
+            decision = datetime(2026, 12, 14, hour, minute - 1)
+            self.fresh.update(coverage_ratio=1, status="fresh", decision_as_of=decision, published_at=decision)
+            self.stock["valid_until"] = decision.replace(hour=15, minute=5)
+            self.stock["explain"]["raw_metrics"]["realtime_quote_time"] = decision
+            self.stock["input_quality"] = dict(quote_time=decision, moneyflow_source_time=decision,
+                moneyflow_grade="A", strict_market_confirmed=True, quote_batch_id="q", moneyflow_batch_id="m")
+            item = project_visibility(self.result, decision.replace(minute=minute))["results"][0]
+            self.assertFalse(item["market_inputs_current"])
+            self.assertIn("outside_continuous_session", item["market_input_blocks"])
+
+    def test_explicit_read_never_silently_recomputes(self):
+        service = SelectionRunService(job_states=FakeJobStates())
+        with self.assertRaisesRegex(ValueError, "不可同时"):
+            service.submit(dict(strategy_id=SID, refresh_snapshot=True, published_only=True))
+        with patch("app.stock_selection.run_tasks.StrategyService") as strategy:
+            strategy.return_value.require_runtime_ready.return_value = {"version": VERSION}
+            service._latest_data_trade_date = Mock()
+            service._resolve_submission_snapshot_meta = Mock(return_value={})
+            with self.assertRaisesRegex(ValueError, "隐式重算"):
+                service.submit(dict(strategy_id=SID, published_only=True))
+
     def test_old_pointer_never_selects_a_snapshot(self):
         service = Mock()
         service._sentiment_read_model_enabled.return_value = False

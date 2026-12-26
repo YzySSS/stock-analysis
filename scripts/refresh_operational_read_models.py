@@ -17,6 +17,9 @@ from app.read_models.materialization import (
     LocalReadModelMaterializer,
 )
 from app.api.routes.dashboard import warm_dashboard_compact_cache
+from app.api.routes.system import _build_system_panels
+from app.read_models.system_panels import publish_panels
+from app.shared.market_clock import SHANGHAI_TZ
 from app.display_cache.events import TaskRunLogger
 
 
@@ -82,6 +85,11 @@ def main(argv: list[str] | None = None) -> int:
             summary_date=args.summary_date,
             captured_at=args.captured_at,
         )
+        if "operational-status" in result["models"] and not args.captured_at:
+            # Capture before reading the first panel; never backdate a live
+            # projection into an explicitly timestamped historical refresh.
+            captured = datetime.now(SHANGHAI_TZ)
+            result["system_panels"] = publish_panels(_build_system_panels(), captured)
         if args.skip_dashboard_cache:
             result["dashboard_cache"] = {"status": "skipped"}
         else:

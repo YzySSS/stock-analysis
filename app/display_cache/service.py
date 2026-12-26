@@ -5,6 +5,7 @@ import math
 import threading
 import time
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Callable
@@ -19,14 +20,18 @@ _LOCK_GUARD = threading.Lock()
 MAX_PAYLOAD_BYTES = 1024 * 1024
 # Fixed allowlist: no user query strings, unbounded key cardinality or private portfolios.
 SCOPES = {
+    'system-compact': ('system',),
     'dashboard': ('market', 'tracking'),
     'dataset': ('dataset',),
     'tracking': ('market', 'tracking'),
     'tracking-filters': ('tracking',),
     'system': ('system',),
 }
-TTLS = {'dashboard': 60, 'dataset': 60, 'tracking': 30, 'tracking-filters': 60, 'system': 60}
-REFRESH = {'dashboard': 15, 'dataset': 30, 'tracking': 15, 'tracking-filters': 30, 'system': 30}
+TTLS = {'dashboard': 60, 'dataset': 60, 'tracking': 30, 'tracking-filters': 60,
+        'system': 60, 'system-compact': 30}
+REFRESH = {'dashboard': 15, 'dataset': 30, 'tracking': 15, 'tracking-filters': 30,
+           'system': 30, 'system-compact': 15}
+_REQUESTS: Counter = Counter()
 
 
 def _day() -> str:
@@ -84,6 +89,18 @@ def entry(name: str) -> dict | None:
     return value if isinstance(value.get('payload'), dict) else None
 
 
+def request_metadata(name: str, cached: dict | None) -> dict:
+    """Count actual page reads, not warmer checks or retries inside a miss."""
+    ttl = TTLS[name]
+    with _LOCK_GUARD:
+        _REQUESTS[name, 'hit' if cached else 'miss'] += 1
+    return {
+        'hit': cached is not None,
+        'ttl_seconds': ttl,
+        'age_seconds': round(time.time() - cached['built_at'], 3) if cached and 'built_at' in cached else None,
+    }
+
+
 @contextmanager
 def lease(name: str, backend=None):
     """Redis owner-token lease, never a business/worker lock.
@@ -137,6 +154,9 @@ def builder(name: str) -> Callable[[], dict]:
     if name == 'system':
         from app.api.routes.system import _build_system_status
         return _build_system_status
+    if name == 'system-compact':
+        from app.api.routes.system import _build_compact_system_status
+        return _build_compact_system_status
     raise ValueError('unknown display projection')
 
 
@@ -154,7 +174,7 @@ def refresh(name: str, load: Callable[[], dict] | None = None, *, only_if_missin
         payload = (load or builder(name))()
         # Metadata describes the source snapshot build, never rewrites source dates.
         value = {'payload': payload, 'built_at': started, 'day': day, 'revisions': before}
-        if before == revisions(name) and day == _day() and owns():
+        if before == revisions(name) and day == _day() and 0 <= time.time() - started < TTLS[name] and owns():
             from app.shared.cache import _encode
             if len(_encode(value)) <= MAX_PAYLOAD_BYTES:
                 get_cache_backend().set(f'{PREFIX}:{name}', value, ttl_seconds=TTLS[name])
@@ -162,33 +182,44 @@ def refresh(name: str, load: Callable[[], dict] | None = None, *, only_if_missin
         return None
 
 
-def get(name: str, load: Callable[[], dict] | None = None) -> dict:
+def get_with_metadata(name: str, load: Callable[[], dict] | None = None) -> tuple[dict, dict]:
     cached = entry(name)
+    metadata = request_metadata(name, cached)
     if cached:
-        return cached['payload']
+        return cached['payload'], metadata
     # Local single-flight plus cross-process lease. Recheck after local wait.
     with _lock('request:' + name):
         cached = entry(name)
         if cached:
-            return cached['payload']
+            return cached['payload'], metadata
         value = refresh(name, load, only_if_missing=True)
         if value:
-            return value['payload']
+            return value['payload'], metadata
         # Another process may own a long provider/SQL build. Wait at most 1s,
         # then a live uncached read keeps Redis optional; never serve expired data.
-        for _ in range(10):
-            cached = entry(name)
-            if cached:
-                return cached['payload']
+        # Keep the cross-worker lease wait inside the compact page's budget.
+        attempts, delay = (4, .01) if name in ('system-compact', 'dashboard') else (10, .1)
+        for _ in range(attempts):
             if not _usable(get_cache_backend()):
                 break
-            time.sleep(.1)
-        return (load or builder(name))()
+            time.sleep(delay)
+            cached = entry(name)
+            if cached:
+                return cached['payload'], metadata
+        return (load or builder(name))(), metadata
+
+
+def get(name: str, load: Callable[[], dict] | None = None) -> dict:
+    return get_with_metadata(name, load)[0]
 
 
 def warm_cycle() -> dict:
     result = {}
     for name in SCOPES:
+        if name == 'system':
+            # The page only consumes the SQL-projected task cards. Leave
+            # unabridged metadata to explicit diagnostic requests.
+            continue
         try:
             cached = entry(name)
             if not cached or time.time() - cached['built_at'] >= REFRESH[name]:
@@ -243,13 +274,18 @@ class DisplayWarmer:
 def diagnostics() -> dict:
     backend = get_cache_backend()
     result = {}
+    with _LOCK_GUARD:
+        counts = _REQUESTS.copy()
     for name in SCOPES:
         value = entry(name)
+        hits, misses = counts[name, 'hit'], counts[name, 'miss']
         result[name] = {
+            'request_hits': hits, 'request_misses': misses,
+            'hit_ratio': round(hits / (hits + misses), 5) if hits + misses else None,
             'usable': value is not None,
             'age_seconds': round(time.time() - value['built_at'], 2) if value else None,
             'max_age_seconds': TTLS[name],
-            'refresh_seconds': REFRESH[name],
+            'refresh_seconds': REFRESH[name] if name != 'system' else None,
             'source_day_guard': 'Asia/Shanghai',
         }
     return {'projections': result, 'warmer': backend.get(f'{PREFIX}:warmer-status')}

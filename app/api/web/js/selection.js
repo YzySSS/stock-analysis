@@ -341,7 +341,7 @@ function stopSelectionRunFeedback(button, status = 'success') {
     button.classList.remove('is-running');
     button.removeAttribute('aria-busy');
     const label = button.querySelector('.run-btn-label');
-    if (label) label.textContent = status === 'failed' ? '重新运行选股' : '开始运行选股';
+    if (label) label.textContent = button.id === 'selection-view-published' ? '读取已发布快照' : '买前重算';
   }
   const liveRun = qs('#selection-live-run');
   if (liveRun) liveRun.hidden = true;
@@ -812,7 +812,7 @@ function renderSentimentContextBlock(context) {
     <div class="muted">匹配说明：${escapeHtml(context.opinion_match_reason || '-')}</div>
     ${context.market_theme_label ? `<div class="muted">主线层级：${escapeHtml(context.market_theme_label)} · 趋势分 ${formatNumber(context.market_theme_trend_score, 1)} · ${escapeHtml(context.market_theme_reason || '-')}</div>` : ''}
     ${context.stock_recognition_label ? `<div class="muted">板块辨识度：${escapeHtml(context.stock_recognition_label)} · 分数 ${formatNumber(context.stock_recognition_score, 1)} · ${escapeHtml(context.stock_recognition_reason || '-')}</div>` : ''}
-    ${context.trade_grade_label ? `<div class="muted">最终分级：${escapeHtml(context.trade_grade_label)} · ${escapeHtml(context.trade_grade_reason || '-')}</div>` : ''}
+    ${context.trade_grade_label ? `<div class="muted">决策时评级（仅观察）：${escapeHtml(context.trade_grade_label)} · ${escapeHtml(context.trade_grade_reason || '-')}</div>` : ''}
     ${context.trade_signal_label ? `<div class="muted">交易状态：${escapeHtml(context.trade_signal_label)} · ${escapeHtml(context.trade_signal_reason || '-')}</div>` : ''}
     ${context.daily_trend_label ? `<div class="muted">日线趋势：${escapeHtml(context.daily_trend_label)} · 分数 ${formatNumber(context.daily_trend_score, 1)}</div>` : ''}
     ${context.chip_structure_label ? `<div class="muted">筹码结构：${escapeHtml(context.chip_structure_label)} · 分数 ${formatNumber(context.chip_structure_score, 1)}</div>` : ''}
@@ -901,8 +901,6 @@ function renderSelectionResultCards(items = [], emptyText = '暂无达标标的'
     const risks = (item.risk_summary || []).slice(0, 1).join('；') || '暂无明显风险提示';
     const sentimentContext = normalizeSentimentContext(item);
     const tradeLabel = sentimentContext?.trade_grade_label || item.trade_grade_label || sentimentContext?.trade_signal_label || item.factor_scores?.trade_signal_label || '';
-    const tradeState = sentimentContext?.trade_grade_state || item.trade_grade_state || sentimentContext?.trade_signal_state || item.factor_scores?.trade_signal_state || '';
-    const tradeBadgeClass = tradeState === 'tradable' ? 'status-ok' : tradeState === 'weak' ? 'status-error' : tradeState === 'watch' ? 'status-warn' : 'status-muted';
     const pctClass = getPctClass(item.price_change_pct) || '';
     const tradePlanText = formatTradePlanInline(item.trade_plan, item.trade_plan_status);
     const turtlePlanText = formatTurtleShadowInline(item.trade_plan);
@@ -922,14 +920,14 @@ function renderSelectionResultCards(items = [], emptyText = '暂无达标标的'
           <strong>${formatNumber(item.score, 2)}</strong>
           <span class="${pctClass}">${formatPercent(item.price_change_pct)}</span>
         </div>
-        ${tradeLabel ? `<div><span class="badge ${tradeBadgeClass}">${escapeHtml(tradeLabel)}</span></div>` : ''}
+        ${selectionEvidenceLabel(item, tradeLabel)}
         <div class="selection-stock-meta">
           <span>${escapeHtml(item.industry_display || item.industry || '暂无行业')}</span>
           <span>${escapeHtml(item.selection_date || '-')}</span>
         </div>
         <div class="selection-stock-prices">
-          <span>入选 ${formatPrice(item.selected_price ?? item.selected_open_price ?? item.selected_close_price)}</span>
-          <span>最新 ${formatPrice(item.current_price)}</span>
+          <span>决策参考 ${formatPrice(item.selected_price ?? item.selected_open_price ?? item.selected_close_price)}</span>
+          <span>${item.review_status === 'preview' ? '参考日收盘 ' + formatPrice(item.close) : '最新 ' + formatPrice(item.current_price)}</span>
         </div>
         ${tradePlanText ? `<div class="selection-card-note">${escapeHtml(tradePlanText)}</div>` : ''}
         ${researchEntryText ? `<div class="selection-card-note">${escapeHtml(researchEntryText)}</div>` : ''}
@@ -971,6 +969,15 @@ function selectionMoneyflowHint(metrics = {}) {
   return '本次未记录可核实的盘中资金时钟';
 }
 
+function selectionEvidenceLabel(item, grade) {
+  const state = { within_window: '决策窗口内', expired: '已过期', stale: '数据过期',
+    insufficient_time: '剩余不足一分钟' }[item.window_status] || '有效期未核实';
+  const flow = { A: '有源时钟', B: '仅采集时间', C: '日频背景', D: '不可用' }[item.input_quality?.moneyflow_grade] || '未核实';
+  const checks = item.market_inputs_current === true ? '查询时行情与资金合格' : '行情或资金未确认';
+  return `<div><span class="badge status-warn">仅观察</span> ${escapeHtml(state)}${grade ? ' · 原始评级：' + escapeHtml(grade) : ''}</div>
+    <div class="muted">${escapeHtml(checks)} · 资金：${escapeHtml(flow)} · 报价 ${escapeHtml(item.selected_price_quote_time || '未记录')}</div>`;
+}
+
 function normalizeRunResponse(result) {
   const runDate = result.run_id?.match(/^selection(?:_preview)?_(\d{4})(\d{2})(\d{2})_/) ? `${result.run_id.match(/^selection(?:_preview)?_(\d{4})(\d{2})(\d{2})_/)[1]}-${result.run_id.match(/^selection(?:_preview)?_(\d{4})(\d{2})(\d{2})_/)[2]}-${result.run_id.match(/^selection(?:_preview)?_(\d{4})(\d{2})(\d{2})_/)[3]}` : null;
   const items = (result.results || []).map((item) => {
@@ -980,11 +987,15 @@ function normalizeRunResponse(result) {
       ...(item.factors || {}),
       ...(explain.summary || {}),
     };
-    const selectedPrice = item.realtime_price ?? factorScores.realtime_price ?? item.close ?? null;
-    const selectedPriceType = item.realtime_price != null || factorScores.realtime_price != null ? 'realtime' : 'daily_close';
-    const selectedPriceTradeDate = item.realtime_trade_date || factorScores.realtime_trade_date || item.trade_date || runDate || '';
-    const selectedPriceQuoteTime = item.realtime_quote_time || factorScores.realtime_quote_time || null;
+    const pinned = item.decision_price;
+    const selectedPrice = pinned?.selected_price ?? null;
+    const selectedPriceType = pinned?.selected_price_type || 'unknown';
+    const selectedPriceTradeDate = pinned?.selected_price_trade_date || '';
+    const selectedPriceQuoteTime = pinned?.selected_price_quote_time || null;
     return {
+      window_status: item.window_status,
+      input_quality: item.input_quality,
+      market_inputs_current: item.market_inputs_current,
       run_id: item.run_id || result.run_id || null,
       rank_no: item.rank_no ?? null,
       code: item.code,
@@ -999,14 +1010,14 @@ function normalizeRunResponse(result) {
       factor_scores: factorScores,
       selected_price: selectedPrice,
       selected_price_type: selectedPriceType,
-      selected_price_source: selectedPriceType === 'realtime' ? 'stock_realtime_snapshot' : 'daily_kline',
+      selected_price_source: selectedPriceType === 'realtime' ? 'stock_realtime_snapshot' : selectedPriceType === 'daily_close' ? 'daily_kline' : null,
       selected_price_trade_date: selectedPriceTradeDate,
       selected_price_quote_time: selectedPriceQuoteTime,
       selected_open_price: selectedPrice,
-      selected_close_price: item.close ?? null,
-      current_price: selectedPrice,
+      selected_close_price: selectedPriceType === 'daily_close' ? selectedPrice : null,
+      current_price: null,
       latest_trade_date: item.trade_date || null,
-      price_change_pct: 0,
+      price_change_pct: null,
       reason_summary: explain.reasons || item.candidate_reasons || [],
       risk_summary: explain.risks || item.candidate_risks || [],
       tracking_days: 0,
@@ -1020,7 +1031,7 @@ function normalizeRunResponse(result) {
       candidate_risks: item.candidate_risks || explain.risks || [],
       missing_fields: item.missing_fields || explain.missing_fields || [],
       open: item.open ?? null,
-      close: item.close ?? null,
+      close: item.close ?? (item.selected_price_source === 'daily_kline' ? item.selected_price : null),
       realtime_price: item.realtime_price ?? factorScores.realtime_price ?? null,
       realtime_pct_chg: item.realtime_pct_chg ?? factorScores.realtime_pct_chg ?? null,
       realtime_trade_date: item.realtime_trade_date || factorScores.realtime_trade_date || null,
@@ -1075,6 +1086,8 @@ function normalizeRunResponse(result) {
   return {
     run_id: result.run_id || null,
     requested_strategy_id: result.strategy?.id || result.strategy_id || null,
+    input_mode: result.input_mode,
+    data_freshness: result.data_freshness,
     strategy: result.strategy || null,
     diagnostics: result.diagnostics || items[0]?.run_diagnostics || null,
     progressive_rerank: result.progressive_rerank || null,
@@ -1120,6 +1133,11 @@ function renderSelectionResults(data) {
   summaryLine.textContent = isNoHistory
     ? (data.message || '当前条件下暂无真实历史选股结果。')
     : `run_id：${data.run_id || '最新'} · 选股交易日：${summary.selected_trade_date || '-'} · 入库时间：${summary.run_created_at || '-'} · 最新交易日：${summary.latest_trade_date || '-'} · 达标展示：${items.length} / 原始入选 ${summary.total_count || 0} 条`;
+  if (data.data_freshness) {
+    const f = data.data_freshness;
+    const mode = {manual_refresh: '本次重算', published: '已发布快照'}[data.input_mode] || '历史结果';
+    summaryLine.textContent += ` · ${mode} · 决策 ${f.decision_as_of || '-'} · 发布 ${f.published_at || '-'} · 核验于 ${f.checked_at || '-'}（北京时间，仅供研究）`;
+  }
   const progressiveSummary = data.progressive_rerank
     ? ` · 舆情精排：板块 ${data.progressive_rerank.local_sector_count ?? 0}→${data.progressive_rerank.selected_sector_count ?? 0}，股票 ${data.progressive_rerank.preliminary_stock_count ?? 0}→${data.count ?? items.length}，Tavily 板块 ${data.progressive_rerank.sector_tavily?.tavily_runs ?? 0} / 个股 ${data.progressive_rerank.stock_tavily?.tavily_runs ?? 0}`
     : '';
@@ -1153,8 +1171,6 @@ function renderSelectionResults(data) {
     const factorScores = item.factor_scores || {};
     const sentimentContext = normalizeSentimentContext(item);
     const tradeLabel = sentimentContext?.trade_grade_label || item.trade_grade_label || factorScores.trade_grade_label || sentimentContext?.trade_signal_label || factorScores.trade_signal_label || item.trade_signal_label || '';
-    const tradeState = sentimentContext?.trade_grade_state || item.trade_grade_state || factorScores.trade_grade_state || sentimentContext?.trade_signal_state || factorScores.trade_signal_state || item.trade_signal_state || '';
-    const tradeBadgeClass = tradeState === 'tradable' ? 'status-ok' : tradeState === 'weak' ? 'status-error' : tradeState === 'watch' ? 'status-warn' : 'status-muted';
     const saveKey = buildSelectionPersistKey(item);
     const isSaved = savedSelectionKeys.has(saveKey);
     const factorSummary = formatFactorSummary(item.factors || factorScores);
@@ -1173,8 +1189,8 @@ function renderSelectionResults(data) {
       `策略版本：${item.strategy_version || '-'}`,
       `最新交易日：${item.latest_trade_date || '-'}`,
       `跟踪状态：${item.review_status || '-'}`,
-      `执行入选价：${formatPrice(item.selected_price ?? item.selected_open_price)}`,
-      `入选价来源：${item.selected_price_type === 'realtime' ? '盘中实时价' : '日线收盘价'}${item.selected_price_quote_time ? `（${item.selected_price_quote_time}）` : ''}`,
+      `决策参考价：${formatPrice(item.selected_price ?? item.selected_open_price)}`,
+      `入选价来源：${item.selected_price_type === 'realtime' ? '决策时报价' : item.selected_price_type === 'daily_close' ? '日线收盘价' : '未核实'}${item.selected_price_quote_time ? `（${item.selected_price_quote_time}）` : ''}`,
       `日线收盘价：${formatPrice(item.selected_close_price)}`,
       `最新价：${formatPrice(item.current_price)}`,
       `区间涨跌幅：${item.price_change_pct ?? '-'}%`,
@@ -1211,7 +1227,7 @@ function renderSelectionResults(data) {
         <td>
           <div>${formatNumber(item.score, 2)}</div>
           <div class="muted">${escapeHtml(factorSummary)}</div>
-          ${tradeLabel ? `<div><span class="badge ${tradeBadgeClass}">${escapeHtml(tradeLabel)}</span></div>` : ''}
+          ${selectionEvidenceLabel(item, tradeLabel)}
         </td>
         <td>
           <div>${item.rank_no ?? '-'}</div>
@@ -1419,6 +1435,10 @@ async function runSelection(event) {
   }
   let runSucceeded = false;
   let finalResult = null;
+  const refresh = button?.id !== 'selection-view-published';
+  lastSelectionResponse = null;
+  qs('#selection-run-id').value = '';
+  hasExecutedSelection = false;
   startSelectionRunFeedback(button);
   renderSelectionRunningPlaceholder();
 
@@ -1428,6 +1448,8 @@ async function runSelection(event) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         strategy_id: strategyId,
+        refresh_snapshot: refresh,
+        published_only: !refresh,
         instrument_type: qs('#instrument-type').value,
         market_board: getMarketBoardValue(),
         limit: Number(qs('#limit').value || 3),

@@ -1,6 +1,7 @@
 """Atomic ordering and fencing for realtime snapshot + minute writes."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager, suppress
 from datetime import datetime
 
@@ -89,7 +90,7 @@ def _universe(cursor, day):
     return codes
 
 
-def _coverage(universe, clocks, cutoff, *, moneyflow, standard, phase):
+def _coverage(universe, clocks, cutoff, *, moneyflow, standard, phase, excluded=None):
     # A near-expiry quote can still become stale during the write itself.
     current = {code for code, stamp in clocks.items() if stamp >= cutoff}
     sh_sz = {code for code in universe if code.startswith(("sh.", "sz."))}
@@ -97,7 +98,12 @@ def _coverage(universe, clocks, cutoff, *, moneyflow, standard, phase):
     def stats(codes):
         n = len(codes)
         actual = len(current.intersection(codes))
+        reasons = Counter(
+            "expired_before_publication" if code in clocks else (excluded or {}).get(code, "no_usable_row")
+            for code in codes.difference(current)
+        )
         return {"expected": n, "covered": actual, "missing": n - actual,
+                "missing_by_reason": dict(reasons),
                 "coverage": actual / n if n else None, "passed": n > 0 and actual * 100 >= n * 98}
 
     # THS is a collection-only feed. A diagnostic SH/SZ write never implies
@@ -106,6 +112,8 @@ def _coverage(universe, clocks, cutoff, *, moneyflow, standard, phase):
     audit = {"phase": phase, "universe_id": fingerprint(sorted(universe)),
              "scope": "all" if require_all else "sh_sz_diagnostic",
              "all": stats(universe), "sh_sz": stats(sh_sz),
+             "sh": stats({code for code in sh_sz if code.startswith("sh.")}),
+             "sz": stats({code for code in sh_sz if code.startswith("sz.")}),
              "bj": stats({code for code in universe if code.startswith("bj.")}),
              "provider_time_verified": not moneyflow}
     if not audit["sh_sz"]["passed"] or (require_all and not audit["all"]["passed"]):
@@ -118,6 +126,7 @@ def _verify_writes(cursor, batch_id, day, count, moneyflow):
     # snapshot row, with a constant partition date; never scan minute history.
     prefix = "stock_realtime_moneyflow" if moneyflow else "stock_realtime"
     key = "uniq_realtime_moneyflow_intraday_minute" if moneyflow else "uniq_realtime_intraday_minute"
+    clock_match = "AND m.provider_observed_at <=> s.provider_observed_at AND m.source=s.source" if moneyflow else ""
     cursor.execute(f"""
         SELECT COUNT(*), COUNT(m.code)
         FROM {prefix}_snapshot s
@@ -125,14 +134,33 @@ def _verify_writes(cursor, batch_id, day, count, moneyflow):
           ON m.trade_date=%s AND m.code=s.code
          AND m.quote_minute=TIMESTAMPADD(SECOND, -SECOND(s.quote_time), s.quote_time)
          AND m.batch_id=s.batch_id AND m.received_at=s.received_at AND m.quote_time=s.quote_time
+         {clock_match}
         WHERE s.trade_date=%s AND s.batch_id=%s
     """, (day, day, batch_id))
     if cursor.fetchone() != (count, count):
         raise ValueError("incomplete realtime snapshot or minute publication")
 
 
+def _require_live_clocks(clocks, cutoff):
+    if min(clocks.values()) < cutoff:
+        raise ValueError("authorized moneyflow batch expired")
+
+
+def _verify_flow_order(cursor, batch_id, now, clocks):
+    # Keep comparison bounded to the retained day. Do not let a newly
+    # timestamped envelope re-publish an earlier upstream batch or source clock.
+    cursor.execute("""
+        SELECT MAX(provider_observed_at), SUM(batch_id=%s)
+        FROM stock_realtime_moneyflow_intraday WHERE trade_date=%s
+    """, (batch_id, now.date()))
+    last_clock, reused = cursor.fetchone()
+    if reused or (last_clock is not None and min(clocks.values()) <= last_clock):
+        raise ValueError("reused or non-increasing authorized moneyflow batch")
+
+
 @contextmanager
-def publication(owner, name, *, clocks, audit, standard=False, **guard):
+def publication(owner, name, *, clocks, audit, standard=False, excluded=None,
+                restrict_universe=False, verified_flow=False, **guard):
     """No second connection: disconnect before COMMIT also loses the transaction.
     GET_LOCK survives COMMIT. The outer lock context releases it only afterwards.
     """
@@ -143,14 +171,23 @@ def publication(owner, name, *, clocks, audit, standard=False, **guard):
             raise RuntimeError("realtime publication requires a transaction")
         with conn.cursor(Cursor) as cursor:
             now = check_publication(cursor, owner, before=True, **guard)
+            if verified_flow:
+                _require_live_clocks(clocks, now - guard["ttl"])
+                _verify_flow_order(cursor, guard["batch_id"], now, clocks)
             universe = _universe(cursor, now.date())
+            if restrict_universe and not universe.issuperset(clocks):
+                raise ValueError("unexpected stock in fallback batch")
             _coverage(universe, clocks, now - guard["ttl"], moneyflow=guard["moneyflow"],
-                      standard=standard, phase="before_write")
+                      standard=standard, phase="before_write", excluded=excluded)
             yield cursor
             _verify_writes(cursor, guard["batch_id"], now.date(), len(clocks), guard["moneyflow"])
             now = check_publication(cursor, owner, before=False, **guard)
+            if verified_flow:
+                _require_live_clocks(clocks, now - guard["ttl"])
             audit.update(_coverage(universe, clocks, now - guard["ttl"], moneyflow=guard["moneyflow"],
-                                   standard=standard, phase="before_commit"))
+                                   standard=standard, phase="before_commit", excluded=excluded))
+            if verified_flow:
+                audit["provider_time_verified"] = True
         try:
             conn.commit()
         except Exception as exc:

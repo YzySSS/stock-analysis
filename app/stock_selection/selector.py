@@ -1882,6 +1882,9 @@ class StockSelector:
         )
 
         candidates = [self._build_candidate(row) for row in rows]
+        if self.strategy_id == "a_share_sentiment_v06":
+            for item, source_row in zip(candidates, rows):
+                item["realtime_source"] = source_row.get("realtime_source")
         expected_realtime_batches = set(self._expected_realtime_batch_ids())
         for candidate in candidates:
             required_components = {
@@ -1974,12 +1977,23 @@ class StockSelector:
                 intraday_diagnostics["status"] = "no_mapped_candidates"
 
             loaded_code_set = set(loaded_codes)
+            provider_mismatches = 0
             for item in mapped:
                 code = str(item.get("code") or "")
                 if code not in loaded_code_set:
                     item["intraday_path"] = {
                         "feature_version": "sentiment-v06-intraday-v1",
                         "data_status": "not_loaded_candidate_cap",
+                        "path_state": "unknown",
+                        "sample_count": 0,
+                    }
+                    continue
+                path_rows = rows_by_code.get(code) or []
+                if path_rows and not self._same_minute_provider(path_rows, item.get("realtime_source")):
+                    provider_mismatches += 1
+                    item["intraday_path"] = {
+                        "feature_version": "sentiment-v06-intraday-v1",
+                        "data_status": "quote_provider_mismatch",
                         "path_state": "unknown",
                         "sample_count": 0,
                     }
@@ -1999,7 +2013,7 @@ class StockSelector:
                     )
                 ]
                 item["intraday_path"] = summarize_intraday_path(
-                    rows_by_code.get(code) or [],
+                    path_rows,
                     decision_as_of=requested_as_of_dt,
                     event_available_at=min(event_times) if event_times else None,
                     minimum_samples=int(
@@ -2014,6 +2028,11 @@ class StockSelector:
                     "mapped_candidates": len(mapped),
                     "loaded_candidates": len(loaded_codes),
                     "truncated_candidates": max(len(mapped) - len(loaded_codes), 0),
+                    "codes_with_minute_rows": len(loaded_code_set.intersection(rows_by_code)),
+                    "quote_provider_mismatches": provider_mismatches,
+                    "complete_path_summaries": sum(
+                        item["intraday_path"].get("data_status") == "complete" for item in mapped
+                    ),
                     "minute_rows": sum(len(rows) for rows in rows_by_code.values()),
                     "window_minutes": int(
                         entry_config.get("intraday_window_minutes") or 45
@@ -2046,6 +2065,11 @@ class StockSelector:
                 market_regime_diagnostics
             )
         return bundle
+
+    @staticmethod
+    def _same_minute_provider(rows, quote_source):
+        """Reject a mixed history as a whole, never stitch across a failover."""
+        return bool(quote_source) and all(row.get("source") == quote_source for row in rows)
 
     @staticmethod
     def _build_raw_metrics(item: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

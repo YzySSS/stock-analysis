@@ -110,7 +110,11 @@ class SelectionRunService:
         strategy_id = str(request.get("strategy_id") or "").strip()
         if not strategy_id:
             raise ValueError("当前未设置默认策略，请明确指定 strategy_id")
+        request = dict(request)
+        published_only = request.pop("published_only", False)
         refresh = bool(request.get("refresh_snapshot"))
+        if published_only and refresh:
+            raise ValueError("读取快照与买前重算不可同时指定")
         if refresh:
             if (strategy_id not in SENTIMENT_STRATEGY_IDS or request.get("forward_protocol_id")
                     or request.get("input_snapshot_id") or request.get("market_board") not in (None, "", "all")):
@@ -131,6 +135,8 @@ class SelectionRunService:
             strategy_id=strategy_id,
             strategy_version=str(capability.get("version") or ""),
         )
+        if published_only and not snapshot_meta.get("snapshot_id"):
+            raise ValueError("已发布快照读取未开启，不能隐式重算")
         if snapshot_meta and request.get("market_board") not in (None, "", "all"):
             raise ValueError("已发布快照只包含全市场入选结果，暂不支持按板块重排")
         request_payload = SelectionTaskPayload(
@@ -533,6 +539,10 @@ class SelectionRunService:
         if include_result:
             if isinstance(result, dict) and "results" in result:
                 result = project_visibility(result)
+                result["input_mode"] = (
+                    "manual_refresh" if request.get("refresh_snapshot")
+                    else "published" if request.get("input_snapshot_id") else "legacy"
+                )
                 payload["data_freshness"] = {**payload["data_freshness"], **result["data_freshness"]}
             payload["result"] = result
         return payload

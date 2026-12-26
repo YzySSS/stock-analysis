@@ -440,8 +440,24 @@ def _merge_independent_freshness(
         merged["daily_kline_missing_trade_days"] > 0
         or merged["factor_input_missing_trade_days"] > 0
     )
+    # A D close arriving ahead of the factor job is normal until the
+    # independent trading calendar says that D itself is due. Never suppress
+    # a gap in an already-due partition, a failed calendar or a future date.
+    merged["factor_sync_state"] = "lagging" if data.get("factor_input_lags_daily_kline") else "aligned"
     if calendar.get("health") != "healthy" or stale:
         merged["health"] = "error"
+        merged["factor_sync_state"] = "overdue" if stale else "unknown"
+    elif (
+        data.get("health") == "warning"
+        and data.get("factor_input_lags_daily_kline")
+        and calendar.get("current_date_is_open") is True
+        and data.get("daily_kline_latest_trade_date") == calendar.get("current_date")
+        and calendar.get("expected_latest_trade_date")
+        and data.get("factor_input_latest_trade_date") == calendar["expected_latest_trade_date"]
+        and calendar.get("completed_through_date")
+        and calendar["completed_through_date"] < calendar["current_date"]
+    ):
+        merged.update(health="healthy", factor_sync_state="pending_within_window")
     return merged
 
 
@@ -754,4 +770,6 @@ def build_operational_readiness() -> dict[str, Any]:
             ],
         },
         "reasons": [*hard_reasons, *warning_reasons],
+        "hard_reasons": hard_reasons,
+        "warning_reasons": warning_reasons,
     }

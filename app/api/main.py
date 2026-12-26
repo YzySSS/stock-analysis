@@ -26,7 +26,7 @@ from app.api.routes.system import router as system_router
 from app.api.routes.trade_strategies import router as trade_strategies_router
 from app.api.routes.tracking import router as tracking_router
 from app.api.routes.web import router as web_router
-from app.shared.observability import request_metrics
+from app.shared.observability import RequestDatabaseTime, request_database_time, request_metrics
 
 
 @asynccontextmanager
@@ -58,6 +58,8 @@ async def observe_request(request: Request, call_next):  # noqa: ANN001
     started = time.perf_counter()
     request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
     status_code = 500
+    db_time = RequestDatabaseTime()
+    timing_token = request_database_time.set(db_time)
     try:
         response = await call_next(request)
         status_code = response.status_code
@@ -74,13 +76,17 @@ async def observe_request(request: Request, call_next):  # noqa: ANN001
             request_id,
         )
         raise
+    finally:
+        request_database_time.reset(timing_token)
 
     duration_ms = (time.perf_counter() - started) * 1000
     route = getattr(request.scope.get("route"), "path", request.url.path)
     request_metrics.observe(request.method, route, status_code, duration_ms)
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Response-Time-Ms"] = f"{duration_ms:.3f}"
-    response.headers["Server-Timing"] = f"app;dur={duration_ms:.3f}"
+    response.headers["Server-Timing"] = (
+        f"app;dur={duration_ms:.3f}, sql;dur={db_time.sql_ms:.3f}, pool;dur={db_time.pool_wait_ms:.3f}"
+    )
     if duration_ms >= 500:
         logger.warning(
             "slow request method=%s route=%s status=%s duration_ms=%.3f request_id=%s",

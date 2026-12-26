@@ -40,6 +40,26 @@ class SentimentPostcloseRefreshTest(unittest.TestCase):
                                  moneyflow_factory=self.money, chip_factory=self.chip,
                                  materializer_factory=self.materializer, **kwargs)
 
+    @patch('scripts.refresh_sentiment_v06_postclose.mysql_read_conn')
+    def test_early_retry_requires_empty_chip_and_no_intervening_task(self, connect):
+        cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        repo = DailyDependencyRepository()
+        start = self.clock.replace(tzinfo=None)
+        now = self.clock.replace(hour=19, minute=7)
+        metadata = {'trade_date': str(start.date()), 'failed_dependency': 'chip',
+                    'snapshot_published': False, 'coverage': {'chip_rows': 0}}
+        row = dict(status='failed', started_at=start, finished_at=start.replace(second=23), metadata_json=metadata)
+        cursor.fetchone.return_value = row
+        self.assertTrue(repo.missing_evening_chip(now))
+        self.assertFalse(repo.missing_evening_chip(now.replace(minute=8)))
+        for other in (None, dict(row, status='success'), dict(row, finished_at=None),
+                      dict(row, started_at=now.replace(tzinfo=None)),
+                      dict(row, metadata_json=dict(metadata, failed_dependency='moneyflow')),
+                      dict(row, metadata_json=dict(metadata, coverage={'chip_rows': 97})),
+                      dict(row, metadata_json=dict(metadata, trade_date='2026-11-13'))):
+            cursor.fetchone.return_value = other
+            self.assertFalse(repo.missing_evening_chip(now))
+
     def test_real_dependency_order_before_snapshot(self):
         self.assertEqual(self.run_refresh()['status'], 'success')
         self.assertEqual(self.calls, [('moneyflow', '2026-11-16'), ('chip', '2026-11-16')])
@@ -138,6 +158,7 @@ class SentimentPostcloseRefreshTest(unittest.TestCase):
             self.run_refresh()
         self.assertEqual(error.exception.evidence['failed_dependency'], 'chip')
         self.assertEqual(error.exception.evidence['coverage']['chip_rows'], 0)
+        self.assertEqual(error.exception.evidence['coverage']['pair_rows'], 0)
         self.assertFalse(self.saved)
         self.materializer.assert_not_called()
 

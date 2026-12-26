@@ -62,9 +62,10 @@ def wait_for_call_auction_snapshot(
         readiness = service.quote_readiness(today=today, policies=policies)
         if readiness.get("ready"):
             return readiness
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or readiness.get("reason") == "outside_observation_window":
             return readiness
-        time.sleep(max(1, min(int(poll_seconds), 30)))
+        time.sleep(min(remaining, max(1, min(int(poll_seconds), 30))))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -75,7 +76,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--wait-seconds", type=int, default=90)
+    # Keep time for scoring and publication before the immutable 09:29 cutoff.
+    parser.add_argument("--wait-seconds", type=int, default=205)
     parser.add_argument("--poll-seconds", type=int, default=5)
     parser.add_argument("--date", help="override local date (YYYY-MM-DD)")
     args = parser.parse_args(argv)

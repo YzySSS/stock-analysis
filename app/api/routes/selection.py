@@ -45,6 +45,7 @@ class SelectionRunRequest(BaseModel):
     save: bool = False
     async_run: bool = True
     refresh_snapshot: bool = False
+    published_only: bool = False
 
 
 class SelectionSaveItemRequest(BaseModel):
@@ -269,6 +270,7 @@ def run_selection(payload: SelectionRunRequest) -> dict:
                 "instrument_type": instrument_type,
                 "market_board": payload.market_board,
                 "refresh_snapshot": payload.refresh_snapshot,
+                **({"published_only": True} if payload.published_only else {}),
                 "save": payload.save,
             }
         )
@@ -366,8 +368,11 @@ def save_selection_item(payload: SelectionSaveItemRequest) -> dict:
             queued = DurableTaskService().enqueue_selection_enrichment(
                 str(code),
                 str(trade_date),
+                **({"through": intraday_cache["through"]} if intraday_cache.get("through") else {}),
             )
             intraday_cache["job_id"] = queued["task_id"]
+            if queued.get("status") == "success" and queued.get("deduplicated"):
+                intraday_cache.update(status="success", deduplicated=True, message="已复用完成的分钟线补全")
         except Exception as exc:
             logger.exception("failed to persist saved selection enrichment task")
             intraday_cache.update(

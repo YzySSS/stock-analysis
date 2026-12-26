@@ -178,7 +178,8 @@ class PrecisionTests(unittest.TestCase):
         from app.shared.strategy_loader import StrategyLoader
         from app.stock_selection.automatic_observation import discover_automatic_observation_policies
         seen = set()
-        for day, epoch in ((11, "20261113"), (14, "20261214"), (15, "20261215")):
+        for day, epoch in ((11, "20261113"), (14, "20261214"), (15, "20261215"),
+                           (21, "20261221"), (28, "20261228")):
             policy, = discover_automatic_observation_policies(StrategyLoader(), today=date(2026, 12, day))
             self.assertEqual(policy.campaign_epoch, "opening_window_v2_" + epoch)
             self.assertEqual(policy.execution_time, "09:25:00")

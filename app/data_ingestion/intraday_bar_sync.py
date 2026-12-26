@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.shared.db import mysql_conn, mysql_read_conn
@@ -211,17 +211,34 @@ def save_bars(bars: list[IntradayBar]) -> int:
             return cursor.rowcount
 
 
-def get_or_fetch_intraday_bars(code: str, trade_date: str | None = None, refresh: bool = False) -> dict[str, Any]:
+def _missing_minutes(cached: list[dict], day: str, through: str) -> set[str]:
+    """Same end-stamped minute grid used to verify a completed save task."""
+    available = {item["minute_time"] for item in cached if (item.get("close") or 0) > 0}
+    expected = {
+        str(datetime.fromisoformat(f"{day} {start}") + timedelta(minutes=i))
+        for start in ("09:30", "13:00") for i in range(1, 121)
+    }
+    return {minute for minute in expected if minute <= through} - available
+
+
+def get_or_fetch_intraday_bars(
+    code: str, trade_date: str | None = None, refresh: bool = False, *, through: str | None = None,
+) -> dict[str, Any]:
     final_code = normalize_code(code)
     final_trade_date = trade_date or latest_trade_date_for_code(final_code) or date.today().isoformat()
     cached = [] if refresh else cached_bars(final_code, final_trade_date)
     source_status = "cached"
     saved_rows = 0
-    if not cached:
+    missing = _missing_minutes(cached, final_trade_date, through) if through else None
+    if missing or (missing is None and not cached):
         bars = fetch_akshare_bars(final_code, final_trade_date)
+        if missing is not None:
+            bars = [bar for bar in bars if bar.minute_time in missing and (bar.close or 0) > 0]
         saved_rows = save_bars(bars)
         cached = cached_bars(final_code, final_trade_date)
         source_status = "fetched" if cached else "empty"
+        if through and _missing_minutes(cached, final_trade_date, through):
+            source_status = "partial" if cached else "empty"
     return {
         "code": final_code,
         "trade_date": final_trade_date,

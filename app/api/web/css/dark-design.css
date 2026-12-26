@@ -901,7 +901,8 @@ body[data-ui="dark-v1"][data-page="login"] .login-brand-mark { text-indent: 0; d
 }
 body[data-ui="dark-v1"][data-page] .selection-command-grid > .card { height: auto !important; align-self: stretch; }
 body[data-ui="dark-v1"][data-page] .selection-terminal-form { flex: 0 0 auto !important; }
-body[data-ui="dark-v1"][data-page] .selection-terminal-form .terminal-actions { margin-top: 0 !important; }
+body[data-ui="dark-v1"][data-page] .selection-terminal-form .terminal-actions { margin-top: 0 !important; grid-column: 1/-1; flex-wrap: wrap; }
+body[data-ui="dark-v1"][data-page] .selection-terminal-form > p.muted { grid-column: 1/-1; margin: 0; }
 body[data-ui="dark-v1"][data-page] .selection-strategy-panel { display: flex; flex-direction: column; }
 body[data-ui="dark-v1"][data-page] .selection-strategy-panel .selection-factor-bars { max-height: 75px; overflow: auto; padding: 8px; }
 body[data-ui="dark-v1"][data-page] .home-overview-grid .home-leadership-card { cursor: help; }

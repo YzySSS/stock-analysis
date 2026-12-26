@@ -21,6 +21,8 @@ from app.shared.db import mysql_read_conn
 from app.shared.file_lock import lock_until_close
 from app.stock_selection.source_windows import daily_valid_sql
 
+TASK_NAME = 'sentiment_v06_postclose_refresh'
+
 
 class PostcloseDependencyError(ValueError):
     def __init__(self, message, *, day, dependency, coverage):
@@ -30,6 +32,32 @@ class PostcloseDependencyError(ValueError):
 
 
 class DailyDependencyRepository:
+    def missing_evening_chip(self, now: datetime) -> bool:
+        """Allow one early retry only for today's empty 18:57 chip response.
+
+        Called before starting the new task, under the same local file lock.
+        Any intervening task, including an unfinished one, suppresses the retry.
+        """
+        if (now.hour, now.minute) != (19, 7):
+            return False
+        start = datetime.combine(now.date(), time(18, 57))
+        with mysql_read_conn() as conn, conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT status, started_at, finished_at, metadata_json FROM task_run_log
+                WHERE task_name=%s AND started_at >= %s
+                ORDER BY id DESC LIMIT 1
+            """, (TASK_NAME, start))
+            row = cursor.fetchone()
+        if (not row or row["status"] != "failed" or row["started_at"].replace(second=0, microsecond=0) != start
+                or not row["finished_at"] or not row["started_at"] <= row["finished_at"] <= now.replace(tzinfo=None)):
+            return False
+        payload = row.get("metadata_json") or {}
+        if isinstance(payload, (str, bytes)):
+            payload = json.loads(payload)
+        return (isinstance(payload, dict) and payload.get("trade_date") == str(now.date())
+                and payload.get("failed_dependency") == "chip" and payload.get("snapshot_published") is False
+                and (payload.get("coverage") or {}).get("chip_rows") == 0)
+
     def active_codes(self) -> set[str]:
         with mysql_read_conn() as conn, conn.cursor() as cursor:
             cursor.execute("""SELECT code FROM stock_basic
@@ -121,7 +149,7 @@ def _sync_pair(repo, day: date, moneyflow_factory, chip_factory) -> dict:
     """Check this response pair before either save; old target-day rows are not evidence."""
     universe = repo.active_codes()
     common = set(universe)
-    counts = {'expected_rows': len(universe)}
+    counts = {'expected_rows': len(universe), 'pair_rows': 0}
     staged = {}
 
     def reject(name, reason):
@@ -153,7 +181,8 @@ def _sync_pair(repo, day: date, moneyflow_factory, chip_factory) -> dict:
         codes = {row.code for row in valid} & universe
         counts[name + '_rows'] = len(codes)
         common.intersection_update(codes)
-        counts['pair_rows'] = len(common)
+        if name == 'chip':
+            counts['pair_rows'] = len(common)
         if len(common) * 100 < len(universe) * 98:
             reject(name, 'current response common coverage below 98%')
         staged[name] = sync, valid
@@ -224,14 +253,18 @@ def refresh_postclose(*, now: datetime | None = None, dry_run: bool = False,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--retry-missing-chip', action='store_true',
+                        help='19:07 only: retry an empty 18:57 chip response once, with a new response pair')
     parser.add_argument('--repair-inputs', action='store_true',
                         help='repair missing same-day stock daily, factor and technical data first')
     args = parser.parse_args()
+    if args.retry_missing_chip and (args.repair_inputs or args.dry_run):
+        parser.error('--retry-missing-chip cannot be combined with --repair-inputs or --dry-run')
     if args.dry_run:
         print(json.dumps(refresh_postclose(dry_run=True), ensure_ascii=False, default=str))
         return 0
     from app.display_cache.events import TaskRunLogger
-    task_name = 'sentiment_v06_postclose_refresh'
+    task_name = TASK_NAME
     run_id = f'{task_name}_{datetime.now():%Y%m%d_%H%M%S_%f}'
     logger = TaskRunLogger()
     (PROJECT_ROOT / 'logs').mkdir(exist_ok=True)
@@ -242,9 +275,15 @@ def main() -> int:
         except BlockingIOError:
             print(json.dumps({'status': 'skipped', 'reason': 'refresh_already_running'}))
             return 0
+        if args.retry_missing_chip and not DailyDependencyRepository().missing_evening_chip(
+                datetime.now(ZoneInfo('Asia/Shanghai'))):
+            print(json.dumps({'status': 'skipped', 'reason': 'no_eligible_empty_chip_receipt',
+                              'external_provider_calls': False}))
+            return 0
         logger.start(task_name, run_id, {'strategy_id': 'a_share_sentiment_v06', 'repair_inputs': args.repair_inputs})
         try:
             result = refresh_postclose(repair_inputs=args.repair_inputs)
+            result['retry_missing_chip'] = args.retry_missing_chip
             archive_warning = result.get('snapshot', {}).get('evidence_archive', {}).get('status') in (
                 'warning', 'snapshot_only')
             message = result['status'] + (' 证据封存告警' if archive_warning else '')
@@ -252,7 +291,8 @@ def main() -> int:
             print(json.dumps(result, ensure_ascii=False, default=str))
             return 0
         except Exception as exc:
-            details = {'error_code': type(exc).__name__, **getattr(exc, 'evidence', {})}
+            details = {'error_code': type(exc).__name__, 'retry_missing_chip': args.retry_missing_chip,
+                       **getattr(exc, 'evidence', {})}
             logger.finish(task_name, run_id, 'failed', str(exc)[:500], details)
             print(json.dumps({'status': 'failed', 'error': str(exc)[:1000], **details}, ensure_ascii=False),
                   file=sys.stderr)

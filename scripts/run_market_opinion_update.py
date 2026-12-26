@@ -1109,6 +1109,7 @@ def main() -> None:
                 aggregate_as_of.date().isoformat(),
                 aggregate_as_of.strftime("%Y-%m-%d %H:%M:%S"),
             )
+        from app.data_ingestion.news_history import live_receipts
         payload = compact_market_opinion_task_metadata(
             {
                 "run_id": run_id,
@@ -1128,13 +1129,7 @@ def main() -> None:
                 "visible_sources": completed_visible_sources,
                 "summary_published": bool(summaries) and not args.dry_run,
                 "errors": errors,
-                "news_history_archive": {
-                    "status": "skipped_dry_run" if args.dry_run else "warning" if any(e["status"] == "warning" for e in news_archive_events) else "sealed" if news_archive_events else "empty",
-                    "batches": len(news_archive_events),
-                    "rows": sum(e.get("rows", 0) for e in news_archive_events),
-                    "warnings": sum(e["status"] == "warning" for e in news_archive_events),
-                    "full_history_backtest_available": False,
-                },
+                "news_history_archive": live_receipts(news_archive_events, dry_run=args.dry_run),
                 "elapsed_seconds": round(time.time() - started, 2),
                 "anti_lookahead_rule": "source_time and received_at must both be <= decision_as_of; available_at is their maximum; timeliness_score is recomputed by event type at aggregate time",
             }

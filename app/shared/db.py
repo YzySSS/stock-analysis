@@ -7,8 +7,9 @@ from threading import Lock
 from typing import Any, Iterator
 
 import pymysql
-from pymysql.cursors import Cursor, DictCursor
+from pymysql.cursors import Cursor as PyMySQLCursor, DictCursor as PyMySQLDictCursor
 from sqlalchemy.pool import QueuePool
+from sqlalchemy.util import queue as pool_queue
 
 from app.shared.settings import mysql_settings, sqlite_settings
 from app.shared.observability import database_metrics
@@ -17,6 +18,46 @@ from app.shared.observability import database_metrics
 _MYSQL_POOL: QueuePool | None = None
 _MYSQL_POOL_LOCK = Lock()
 _MYSQL_POOL_SETTINGS_SIGNATURE: tuple[Any, ...] | None = None
+
+
+class _TimedQuery:
+    # Both execute() and chunked executemany() go through this once per
+    # buffered server round trip. No params, text or results are retained.
+    def _query(self, q):
+        started = time.perf_counter()
+        success = False
+        try:
+            result = super()._query(q)
+            success = True
+            return result
+        finally:
+            database_metrics.observe_sql((time.perf_counter() - started) * 1000, success)
+
+
+class Cursor(_TimedQuery, PyMySQLCursor):
+    pass
+
+
+class DictCursor(_TimedQuery, PyMySQLDictCursor):
+    pass
+
+
+class _TimedPoolQueue(pool_queue.Queue):
+    """Measure the queue separately from connection creation and pre-ping."""
+    def get(self, block=True, timeout=None):
+        started = time.perf_counter()
+        timed_out = False
+        try:
+            return super().get(block, timeout)
+        except pool_queue.Empty:
+            timed_out = block
+            raise
+        finally:
+            database_metrics.observe_pool_wait((time.perf_counter() - started) * 1000, timed_out)
+
+
+class _TimedQueuePool(QueuePool):
+    _queue_class = _TimedPoolQueue
 
 
 def _mysql_pool_signature() -> tuple[Any, ...]:
@@ -83,7 +124,7 @@ def _mysql_pool() -> QueuePool:
             _dispose_mysql_pools_locked()
             _MYSQL_POOL_SETTINGS_SIGNATURE = signature
         if _MYSQL_POOL is None:
-            _MYSQL_POOL = QueuePool(
+            _MYSQL_POOL = _TimedQueuePool(
                 _new_mysql_connection,
                 pool_size=mysql_settings.pool_size,
                 max_overflow=mysql_settings.pool_max_overflow,
@@ -111,7 +152,12 @@ def _checkout_mysql_connection(dict_cursor: bool) -> Any:
         connection.invalidate()
         connection.close()
         replacement = _mysql_pool().connect()
-        replacement.ping(reconnect=False)
+        try:
+            replacement.ping(reconnect=False)
+        except Exception:
+            replacement.invalidate()
+            replacement.close()
+            raise
         return _CursorModeConnection(replacement, dict_cursor=dict_cursor)
 
 

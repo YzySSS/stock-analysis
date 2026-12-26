@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from contextlib import AbstractContextManager
 from datetime import date
 from typing import Any, Callable, Sequence
 
 from app.data_ingestion.market_opinion_repository import hydrate_sector_opinion_rows
+from app.data_ingestion.providers.contracts import fingerprint
 from app.shared.db import mysql_conn, mysql_read_conn
 from app.stock_selection.source_windows import daily_valid_sql, moneyflow_window_sql, quote_window_sql
 
@@ -423,9 +425,16 @@ class SelectionRepository:
             return []
         placeholders = ",".join(["%s"] * len(normalized_codes))
         per_code_limit = max(1, min(int(max_rows_per_code), 20))
+        ledger_clocks = """
+            relation.created_at AS relation_recorded_at,
+            relation.updated_at AS relation_updated_at,
+            revision.created_at AS revision_recorded_at,
+            evidence.created_at AS evidence_recorded_at,
+        """ if self._replay_evidence is not None else ""
         sql = f"""
         WITH ranked_evidence AS (
         SELECT
+            {ledger_clocks}
             relation.relation_id,
             relation.canonical_event_id,
             relation.event_revision,
@@ -520,7 +529,63 @@ class SelectionRepository:
         with self._read_connect() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(sql, params)
-                return cursor.fetchall() or []
+                rows = cursor.fetchall() or []
+        if self._replay_evidence is not None:
+            # Preserve join keys and independent DB clocks without adding
+            # ancillary proof fields to the frozen selector's candidate hash.
+            links = []
+            for row in rows:
+                link = {key: row.get(key) for key in (
+                    "code", "relation_id", "relation_evidence_id", "valid_from", "valid_until",
+                    "canonical_event_id", "event_revision", "revision_hash", "evidence_id",
+                    "raw_id", "raw_payload_hash", "source_id", "original_news_id",
+                )}
+                for field in ("relation_recorded_at", "relation_updated_at",
+                              "revision_recorded_at", "evidence_recorded_at"):
+                    link[field] = row.pop(field, None)
+                links.append(link)
+            self._replay_evidence["ledger_refs"] = links
+        return rows
+
+    def capture_news_runs(self, decision):
+        """Pin task identities at read time, not by rescanning an archive directory.
+
+        Only same-day independent collector receipts are accepted. Anything
+        outside this bounded scope retains missing proof, never a made-up clock.
+        """
+        if self._replay_evidence is None:
+            return
+        with self._read_connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT run_id, metadata_json
+                    FROM task_run_log
+                    WHERE task_name='market_opinion_update'
+                      AND status IN ('success','partial_success')
+                      AND created_at >= DATE(%s) AND finished_at < %s
+                    ORDER BY id DESC LIMIT 65
+                    """,
+                    (decision, decision.replace(microsecond=0)),
+                )
+                rows = cursor.fetchall() or []
+        refs = {}
+        for row in rows:
+            metadata = row.get("metadata_json")
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            if not isinstance(metadata, dict) or not metadata.get("summary_published"):
+                continue
+            key = row.get("run_id")
+            if not key or key in refs or metadata.get("run_id") != key:
+                self._replay_evidence["news_runs"] = {"status": "ambiguous"}
+                return
+            refs[key] = fingerprint(metadata)
+        self._replay_evidence["news_runs"] = {
+            "status": "truncated" if len(rows) > 64 else "complete",
+            "scope": "same_day_visible_summaries",
+            "receipts": refs,
+        }
 
     def load_sentiment_v06_direct_candidate_codes(
         self,
@@ -850,6 +915,7 @@ class SelectionRepository:
             mf.buy_elg_amount,
             mf.sell_elg_amount,
             realtime.latest_price AS realtime_price,
+            realtime.source AS realtime_source,
             realtime.pct_chg AS realtime_pct_chg,
             realtime.pre_close AS realtime_pre_close,
             realtime.open_price AS realtime_open,

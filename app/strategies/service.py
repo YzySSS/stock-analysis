@@ -1096,6 +1096,8 @@ class StrategyService:
             "status": "queued" if code and trade_date else "skipped",
             "trade_date": str(trade_date) if trade_date else None,
         }
+        if item.get("selected_price_quote_time"):
+            intraday_cache["through"] = str(item["selected_price_quote_time"])
         if not code or not trade_date:
             intraday_cache["reason"] = "missing code/trade_date"
 
