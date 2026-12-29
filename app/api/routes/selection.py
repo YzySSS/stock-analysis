@@ -281,6 +281,7 @@ def run_selection(payload: SelectionRunRequest) -> dict:
 
 @router.get("/selection/runs/{run_id}")
 def get_selection_run(run_id: str, include_result: bool = True) -> dict:
+    """Full results include read-time research states; status polling never loads the pools."""
     try:
         return SelectionRunService().get_run(run_id, include_result=include_result)
     except ValueError as exc:

@@ -280,7 +280,9 @@ class StrategyService:
         for item in items:
             item["run_id"] = final_run_id
         manifest = dict(snapshot.manifest)
+        from app.stock_selection.projection_store import snapshot_extension
         return {
+            **snapshot_extension(manifest),
             "run_id": final_run_id,
             "strategy_id": strategy_id,
             "score_threshold": effective_threshold,

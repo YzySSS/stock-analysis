@@ -438,6 +438,9 @@ class SelectionRunService:
             logger.warning("selection success ignored after ownership/status change run_id=%s", run_id)
             return
         self._refresh_cached_status(run_id)
+        if request and request.refresh_snapshot and request.input_snapshot_id:
+            from app.research.forward_cohort import record_manual_observation
+            record_manual_observation(run_id, request.input_snapshot_id)
         if request and request.forward_protocol_id and request.forward_observation_id:
             try:
                 ForwardObservationRepository().finalize_success(
@@ -538,7 +541,8 @@ class SelectionRunService:
         }
         if include_result:
             if isinstance(result, dict) and "results" in result:
-                result = project_visibility(result)
+                from app.stock_selection.projection_store import current_extension
+                result = project_visibility(current_extension(result))
                 result["input_mode"] = (
                     "manual_refresh" if request.get("refresh_snapshot")
                     else "published" if request.get("input_snapshot_id") else "legacy"

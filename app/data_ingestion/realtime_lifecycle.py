@@ -944,14 +944,26 @@ def _delete_trade_date(table_name: str, trade_date: date) -> dict[str, Any]:
 
 
 def apply_retention(policy: RealtimeLifecyclePolicy | None = None, *, protected_raw_dates: Iterable[date] = ()) -> dict[str, Any]:
+    from app.research.observation_tape import retention_check
+
     protected = {normalize_trade_date(value) for value in protected_raw_dates}
     final_policy = (policy or RealtimeLifecyclePolicy()).validate()
     raw_actions = []
-    for target in expired_trade_dates(_date_rows("stock_realtime_intraday"), final_policy.raw_trade_days):
+    expired = expired_trade_dates(_date_rows("stock_realtime_intraday"), final_policy.raw_trade_days)
+    for target in expired:
         if target in protected:
             raw_actions.append({"trade_date": target.isoformat(), "method": "protected_failed_tracked_copy"})
         elif _rollup_complete(target, final_policy.intervals):
-            raw_actions.append(_delete_trade_date("stock_realtime_intraday", target))
+            # One extra raw session at most. A missing worker cannot hold
+            # unbounded full-market data; record a terminal gap before expiry.
+            tape = retention_check(target, grace=target == expired[-1])
+            if tape and tape["status"] == "pending":
+                action = {"trade_date": target.isoformat(), "method": "protected_pending_research_tape"}
+            else:
+                action = _delete_trade_date("stock_realtime_intraday", target)
+            if tape:
+                action["observation_tape"] = tape
+            raw_actions.append(action)
         else:
             raw_actions.append({"trade_date": target.isoformat(), "method": "protected_incomplete_rollup"})
 
@@ -1102,6 +1114,10 @@ def run_lifecycle(policy: RealtimeLifecyclePolicy | None = None) -> dict[str, An
             protected = {normalize_trade_date(item["trade_date"]) for item in tracked
                          if item.get("status") == "failed"}
             retention = apply_retention(final_policy, protected_raw_dates=protected)
+            for item in retention.get("raw", []):
+                if item.get("observation_tape"):
+                    failures.append({"stage": "observation_tape", "trade_date": item["trade_date"],
+                                     **item["observation_tape"]})
         except Exception as exc:
             retention = {
                 "status": "failed",

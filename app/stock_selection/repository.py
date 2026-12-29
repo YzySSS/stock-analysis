@@ -574,7 +574,12 @@ class SelectionRepository:
             metadata = row.get("metadata_json")
             if isinstance(metadata, str):
                 metadata = json.loads(metadata)
-            if not isinstance(metadata, dict) or not metadata.get("summary_published"):
+            # A marker-only log no longer carries summary_published; ignoring
+            # it could turn a missing independent news version into a pass.
+            if not isinstance(metadata, dict) or "_task_log_metadata" in metadata:
+                self._replay_evidence["news_runs"] = {"status": "truncated"}
+                return
+            if not metadata.get("summary_published"):
                 continue
             key = row.get("run_id")
             if not key or key in refs or metadata.get("run_id") != key:

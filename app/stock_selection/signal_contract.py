@@ -56,6 +56,22 @@ def _market_status(item, freshness, decision, now, state):
     }
 
 
+def _signal_state(item):
+    event = item.get("signal_event")
+    if event in ("superseded", "ended"):
+        return "ended"
+    if event == "invalidated" or item.get("entry_eligibility") == "invalid":
+        return "invalidated"
+    if item["window_status"] in ("expired", "stale"):
+        return "expired"
+    if (not item["market_inputs_current"] or event == "unknown"
+            or item.get("reason") == "original_pass_unconfirmed"):
+        return "evidence_missing"
+    if item.get("pool") == "conditional" or item.get("entry_eligibility") == "conditions_met":
+        return "research_met"
+    return "waiting"
+
+
 def project_visibility(result: dict, now: datetime | None = None) -> dict:
     """Add read-time facts without changing the recorded decision or its grade."""
     now = to_shanghai_wall_clock(now or datetime.now(SHANGHAI_TZ))
@@ -64,8 +80,7 @@ def project_visibility(result: dict, now: datetime | None = None) -> dict:
     published = _time(freshness.get("published_at"))
     freshness["checked_at"] = now.isoformat()
     freshness["decision_age_seconds"] = int((now - decision).total_seconds()) if decision else None
-    items = []
-    for original in result.get("results") or []:
+    def visible(original):
         item = dict(original)
         deadline = _time(item.get("valid_until"))
         if not decision or not published or not decision <= published <= now:
@@ -97,7 +112,23 @@ def project_visibility(result: dict, now: datetime | None = None) -> dict:
         # Historical scores and "conditions_met" describe the original research decision only.
         item["current_signal_grade"] = "watch"
         item["observation_only"] = True
-        items.append(item)
+        item["signal_state"] = _signal_state(item)
+        # The browser must also expire at the *older source's* TTL,
+        # not just at the end of the nominal five-minute research window.
+        if deadline and deadline > now:
+            transitions = [deadline]
+            if item["market_inputs_current"]:
+                transitions.extend(_time(item["input_quality"][key]) + timedelta(seconds=QUOTE_TTL_SECONDS)
+                                   for key in ("quote_time", "moneyflow_source_time"))
+                transitions.append(deadline - timedelta(seconds=60))
+            item["recheck_ms"] = max(1, int((min(transitions) - now).total_seconds() * 1000))
+        return item
+
+    items = [visible(row) for row in result.get("results") or []]
+    if "candidate_pools" in result:
+        result = {**result, "candidate_pools": {
+            key: [visible(row) for row in rows] for key, rows in result["candidate_pools"].items()
+        }}
     freshness["market_inputs_current_count"] = sum(x["market_inputs_current"] for x in items)
     return {**result, "results": items, "data_freshness": freshness}
 
@@ -113,6 +144,8 @@ def _object(value) -> dict:
 def recorded_selection(row: dict | None, *, run_id: str, strategy_id: str, version: str,
                        submitted: dict, snapshot_id: str | None = None) -> tuple[dict, float | None]:
     """Use only identity from the client; load evidence, prices and score from the run."""
+    if any(key in submitted for key in ("pool", "pool_rank", "signal_id", "projection_version")):
+        raise ValueError("研究分池不能通过原选股结果入口保存")
     if not row or row.get("status") != "success" or row.get("run_id") != run_id:
         raise ValueError("只能保存已成功的原始选股任务")
     request = _object(row.get("request_json"))

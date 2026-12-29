@@ -10,6 +10,11 @@ from app.shared.db import mysql_conn, ping_mysql
 SMOKE_DATABASE_BASENAME = "stock_migration_smoke"
 REQUIRED_TABLES = {
     "schema_migration",
+    "research_projection_manifest", "research_candidate_projection",
+    "research_signal_event", "research_signal_head",
+    "research_forward_cohort", "research_forward_observation", "research_snapshot_visibility",
+    "research_tape_target", "research_tape_day", "research_tape_slice",
+    "provider_schedule_slot", "provider_attempt_receipt",
     "stock_basic",
     "daily_kline",
     "factor_input_daily",

@@ -28,6 +28,7 @@ from app.data_ingestion.providers.publication import (
 from app.stock_selection.source_windows import QUOTE_TTL_SECONDS
 from app.data_ingestion.providers.paging import FeedFailure, SinaSpot
 from app.data_ingestion.providers.quote_bridge import load_quotes
+from app.data_ingestion.providers.receipts import Attempt
 from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
 
 TASK_NAME = "stock_realtime_snapshot_update"
@@ -208,6 +209,8 @@ def fetch_spot_rows(
                     if (attempt + 1 >= attempts or not _refused_connection(exc)
                             or (isinstance(progress, dict) and progress.get("stage", "count") != "count")):
                         raise
+                    if isinstance(progress, dict):
+                        progress["connection_retries"] = attempt + 1
                     time.sleep(max(0, retry_seconds))
 
 
@@ -397,6 +400,7 @@ def save_rows(rows: list[RealtimeRow], batch_id: str, lock_owner=None, *, source
         "batch_id": batch_id,
         "provider": source,
         "published_rows": len(rows),
+        "earliest_quote_time": min(clocks.values()).isoformat(),
         "latest_quote_time": latest.quote_time,
         "snapshot_rows": snapshot_rows,
         "intraday_rows": intraday_rows,
@@ -468,15 +472,22 @@ def main() -> None:
         parser.error("a positive finite total fetch timeout is required")
     now = datetime.now()
     run_id = f"realtime_snapshot_{now.strftime('%Y%m%d_%H%M%S_%f')}"
+    with Attempt("quote", run_id, SOURCE, scheduled=not args.force) as attempt:
+        _scheduled(args, now, run_id, attempt)
+
+
+def _scheduled(args, now, run_id, attempt):
     logger = TaskRunLogger()
 
     if not args.force and not is_trading_time(now):
+        attempt.finish("off_session")
         payload = {"reason": "outside_trading_time", "now": now.isoformat(timespec="seconds")}
         print(json.dumps({"status": "skipped", **payload}, ensure_ascii=False))
         return
 
     lock_handle = acquire_mysql_advisory_lock(LOCK_NAME)
     if lock_handle is None:
+        attempt.finish("lock_conflict")
         payload = {"reason": "previous_run_still_running"}
         print(json.dumps({"status": "skipped", **payload}, ensure_ascii=False))
         return
@@ -489,9 +500,10 @@ def main() -> None:
             try:
                 lock_until_close(state_lock, blocking=False)
             except BlockingIOError:
+                attempt.finish("state_lock_conflict")
                 print(json.dumps({"status": "skipped", "reason": "previous_run_still_running"}))
                 return
-            _collect(args, logger, run_id, now, lock_handle)
+            _collect(args, logger, run_id, now, lock_handle, attempt)
     finally:
         release_error = release_mysql_advisory_lock(lock_handle)
         if release_error:
@@ -541,7 +553,9 @@ def _fallback(filename, provider):
     return rows, audit
 
 
-def _collect(args, logger, run_id, now, lock_handle):
+def _collect(args, logger, run_id, now, lock_handle, attempt=None):
+    if attempt is None:
+        attempt = Attempt("quote", run_id, SOURCE, scheduled=False)
     started = time.time()
     state = {}
     db_result = None
@@ -555,6 +569,8 @@ def _collect(args, logger, run_id, now, lock_handle):
         state = load_state()
         should_skip, reason = should_skip_for_degrade(now, state)
         skip_primary = should_skip and (not args.force or state.get("failure_class") == "access")
+        if skip_primary:
+            attempt.finish("circuit_open")
         if skip_primary and not fallback_enabled:
             print(json.dumps({"status": "skipped", "reason": reason, "state": state}, ensure_ascii=False))
             return
@@ -565,11 +581,15 @@ def _collect(args, logger, run_id, now, lock_handle):
         else:
             progress["probe"] = state.get("probe")
             try:
+                attempt.request(progress)
                 rows, audit, excluded, raw_count = _primary(args, run_id, mode, progress)
+                attempt.publishing(rows, SOURCE, run_id)
                 publish_start = time.monotonic()
                 db_result = save_rows(rows, batch_id=run_id, lock_owner=lock_handle, excluded=excluded)
+                attempt.committed(db_result)
                 progress["publish_seconds"] = round(time.monotonic() - publish_start, 3)
             except (FeedFailure, UnusableQuotes, CoverageError, RejectedBatch) as exc:
+                attempt.failed(exc)
                 state["last_failed_request_at"] = now.isoformat(timespec="seconds")
                 state = mark_failure(state, datetime.now(), exc, args.failure_threshold, args.degraded_minutes)
                 primary_failure = {"failure_class": state["failure_class"], "reason": state["last_error"],
@@ -580,12 +600,15 @@ def _collect(args, logger, run_id, now, lock_handle):
             # One disjoint, local whole-batch attempt. Never retry a write,
             # a lost lock, a superseded batch or an unknown commit outcome.
             audit = None
+            attempt.fallback("bridge_" + fallback_provider)
             fallback_started = time.monotonic()
             rows, audit = _fallback(fallback_file, fallback_provider)
             raw_count = len(rows)
             progress["fallback_seconds"] = round(time.monotonic() - fallback_started, 3)
+            attempt.publishing(rows, audit["provider"], audit["batch_id"])
             publish_start = time.monotonic()
             db_result = save_rows(rows, batch_id=audit["batch_id"], lock_owner=lock_handle, source=audit["provider"])
+            attempt.committed(db_result)
             progress["publish_seconds"] = round(time.monotonic() - publish_start, 3)
         else:
             state = mark_success(state, datetime.now())
@@ -605,8 +628,10 @@ def _collect(args, logger, run_id, now, lock_handle):
             **db_result,
         }
         logger.finish(TASK_NAME, run_id, "success", f"realtime snapshot updated, rows={len(rows)}, elapsed={elapsed}s", payload)
+        attempt.finish("published", payload)
         print(json.dumps(payload, ensure_ascii=False))
     except Exception as exc:
+        attempt.failed(exc)
         elapsed = round(time.time() - started, 2)
         payload = {
             "run_id": run_id,

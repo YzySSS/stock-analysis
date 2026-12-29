@@ -34,7 +34,7 @@ def _read_tasks(task_name, ids):
     return result
 
 
-def inspect_run(run_id):
+def inspect_run(run_id, *, require_provider_receipts=False):
     task, = _read_tasks("sentiment_candidate_snapshot_materialize", [run_id])
     receipts = task.get("evidence_archive") or {}
     if (task.get("strategy_id") != "a_share_sentiment_v06" or task.get("strategy_version") != "0.6.0"
@@ -66,22 +66,29 @@ def inspect_run(run_id):
     del envelope
     if not ids:
         raise ValueError("no independent news tasks")
+    news_tasks = _read_tasks("market_opinion_update", ids)
+    if require_provider_receipts:
+        from app.data_ingestion.providers.receipts import verify_news_tasks
+        verify_news_tasks(news_tasks, decision)
     rows = project_inputs(archive, key, news_archive=NewsHistoryArchive(),
-                          news_receipts=_read_tasks("market_opinion_update", ids),
+                          news_receipts=news_tasks,
                           expected_pit_sha256=inputs["pit_sha256"])
     report = projection_diagnostics(rows)
     if not report["rows"]:
         raise ValueError("empty input universe")
     return {"status": "measured", "research_only": True, "news_task_count": len(ids),
+            "news_provider_journal": "matched" if require_provider_receipts else "not_checked",
             "snapshot_digest": snapshot["sha256"][:12], "input_digest": key[:12], **report}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task-run-id", required=True)
+    parser.add_argument("--require-provider-receipts", action="store_true",
+                        help="also bind all news task metadata to the independent provider journal")
     args = parser.parse_args(argv)
     try:
-        report = inspect_run(args.task_run_id)
+        report = inspect_run(args.task_run_id, require_provider_receipts=args.require_provider_receipts)
     except Exception as exc:
         # No echo of vendor payloads, symbols, paths, credentials or raw identifiers.
         print(json.dumps({"status": "blocked", "error_type": type(exc).__name__,

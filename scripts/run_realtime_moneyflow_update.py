@@ -16,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from app.stock_selection.source_windows import COLLECTION_TTL_MINUTES, QUOTE_TTL_SECONDS
 from app.shared.mysql_lock import acquire_mysql_advisory_lock, release_mysql_advisory_lock
+from app.shared.settings import _get_bool_env
 from app.display_cache.events import TaskRunLogger
 from app.data_ingestion.providers.adapters.local import FLOW as SOURCE
 from app.data_ingestion.providers.adapters.ths import check_flow_batch
@@ -26,6 +27,7 @@ from app.data_ingestion.providers.publication import (
     CommitUnconfirmed, CoverageError, fenced_upsert, publication, require_owner,
 )
 from app.data_ingestion.providers.realtime import RejectedBatch, route_frame, routing
+from app.data_ingestion.providers.receipts import Attempt
 
 TASK_NAME = "stock_realtime_moneyflow_update"
 LOCK_NAME = "stock_realtime_moneyflow_update_lock"
@@ -82,6 +84,28 @@ def convert_rows(df, now: datetime, received_at: datetime) -> list[RealtimeMoney
         requested_at=now, received_at=received_at, storage_type=RealtimeMoneyflowRow, legacy_rows=None,
     )
     return rows
+
+
+def _history_cutoff(cursor, current_trade_date: str, retention_days: int):
+    """Keep at most one preceding observed session for a delayed tape worker.
+
+    The trade_date index crosses weekends and holidays without guessing the
+    previous session. This never extends the live snapshot or changes scoring.
+    """
+    cutoff = date.fromisoformat(current_trade_date) - timedelta(days=max(retention_days - 1, 0))
+    if _get_bool_env("RESEARCH_TAPE_ENABLED", False):
+        cursor.execute("""
+            SELECT prior_day.trade_date, t.status
+            FROM (
+                SELECT MAX(trade_date) AS trade_date
+                FROM stock_realtime_moneyflow_intraday WHERE trade_date < %s
+            ) prior_day
+            LEFT JOIN research_tape_day t ON t.trade_date=prior_day.trade_date
+        """, (current_trade_date,))
+        previous, status = cursor.fetchone()
+        if previous and status not in ("sealed", "no_targets"):
+            cutoff = min(cutoff, previous)
+    return cutoff.isoformat()
 
 
 def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id: str, lock_owner=None,
@@ -161,7 +185,6 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id
         "batch_id provider_observed_at source_code name latest_price pct_chg turnover_rate inflow_amount outflow_amount net_amount amount source source_unit",
         snapshot=False,
     )
-    cutoff = (date.today() - timedelta(days=max(retention_days - 1, 0))).isoformat()
     ttl = timedelta(seconds=QUOTE_TTL_SECONDS) if verified else timedelta(minutes=COLLECTION_TTL_MINUTES)
     guard = dict(stamp=rows[0].quote_time, receipt=rows[0].received_at, ttl=ttl, moneyflow=True)
     audit = {}
@@ -176,6 +199,7 @@ def save_rows(rows: list[RealtimeMoneyflowRow], retention_days: int, *, batch_id
         deleted_stale_snapshot_rows = cursor.rowcount
         cursor.executemany(intraday_sql, intraday_values)
         intraday_rows = cursor.rowcount
+        cutoff = _history_cutoff(cursor, current_trade_date, retention_days)
         cursor.execute("DELETE FROM stock_realtime_moneyflow_intraday WHERE trade_date < %s", (cutoff,))
         deleted_old_rows = cursor.rowcount
     return {
@@ -195,15 +219,24 @@ def main() -> None:
     args = parser.parse_args()
 
     now = datetime.now()
+    run_id = f"stock_realtime_moneyflow_{now.strftime('%Y%m%d_%H%M%S_%f')}"
+    vendor = os.getenv("REALTIME_MONEYFLOW_PROVIDER", "").strip()
+    with Attempt("moneyflow", run_id, "licensed_" + vendor if vendor else SOURCE,
+                 scheduled=not args.force) as attempt:
+        _scheduled(args, now, run_id, attempt)
+
+
+def _scheduled(args, now, run_id, attempt):
     if not args.force and not is_trading_time(now):
+        attempt.finish("off_session")
         print(json.dumps({"status": "skipped", "reason": "outside_trading_time", "now": now.isoformat(timespec="seconds")}, ensure_ascii=False))
         return
     lock_handle = acquire_mysql_advisory_lock(LOCK_NAME)
     if lock_handle is None:
+        attempt.finish("lock_conflict")
         print(json.dumps({"status": "skipped", "reason": "previous_run_still_running"}, ensure_ascii=False))
         return
 
-    run_id = f"stock_realtime_moneyflow_{now.strftime('%Y%m%d_%H%M%S_%f')}"
     logger = TaskRunLogger()
     started = time.time()
     audit = None
@@ -218,6 +251,7 @@ def main() -> None:
         if bool(filename) != bool(provider):
             raise ValueError("both authorized moneyflow settings are required")
         stage = "fetch"
+        attempt.request(progress)
         requested_at = datetime.now()
         fetch_started = time.monotonic()
         source, batch_id = SOURCE, run_id
@@ -239,9 +273,11 @@ def main() -> None:
             )
             progress["normalize_seconds"] = round(time.monotonic() - started_stage, 3)
         stage = "publish"
+        attempt.publishing(rows, source, batch_id)
         started_stage = time.monotonic()
         db_result = save_rows(rows, retention_days=args.retention_days, batch_id=batch_id, lock_owner=lock_handle,
                               standard=mode == "standard", source=source)
+        attempt.committed(db_result)
         progress["publish_seconds"] = round(time.monotonic() - started_stage, 3)
         stage = "finish"
         elapsed = round(time.time() - started, 2)
@@ -271,8 +307,10 @@ def main() -> None:
             **db_result,
         }
         logger.finish(TASK_NAME, run_id, "success", f"stock realtime moneyflow updated, rows={len(rows)}, elapsed={elapsed}s", payload)
+        attempt.finish("published", payload)
         print(json.dumps(payload, ensure_ascii=False))
     except Exception as exc:
+        attempt.failed(exc)
         payload = {"run_id": run_id, "status": "failed", "error_type": type(exc).__name__, "error": str(exc)[:500]}
         payload["transport"] = progress
         payload["failure_stage"] = stage

@@ -23,6 +23,7 @@ from app.stock_selection.paired_candidate_rows import PairedCandidateRows
 from app.stock_selection.repository import SelectionRepository
 from app.shared.market_clock import to_shanghai_wall_clock
 from app.stock_selection.input_quality import input_gate
+from app.stock_selection.candidate_pools import enabled as research_enabled
 from app.stock_selection.source_windows import (
     daily_valid_sql,
     QUOTE_TTL_SECONDS,
@@ -1397,6 +1398,36 @@ class SentimentSnapshotMaterializationService:
                 raise SentimentSnapshotMaterializationError("scheduled quote batch or decision window changed")
 
     @staticmethod
+    def _capture_projection(selector, audit, batches, read_connection_factory):
+        decision = audit.decision_as_of
+        if (audit.clock_mode != "intraday" or not time(9, 15) <= decision.time() <= time(15)
+                or not (research_enabled() or research_enabled("TAPE"))):
+            return
+        selector.research_inputs = (decision, batches)
+        if not (research_enabled() and selector.strategy_id == "a_share_sentiment_v05"
+                and research_enabled("PROVIDER_RECEIPTS") and read_connection_factory):
+            return
+        # Two indexed lookups on the existing consistent read, never per security.
+        from app.data_ingestion.providers.receipts import verified_publication
+        proofs = {}
+        with read_connection_factory() as conn, conn.cursor() as cursor:
+            for source, table in (("quote", "stock_realtime_snapshot"),
+                                  ("moneyflow", "stock_realtime_moneyflow_snapshot")):
+                matches = [row for row in batches if row.dataset_name == table]
+                batch_id = matches[0].metadata.get("provider_batch_ids") if len(matches) == 1 else None
+                proofs[source] = verified_publication(
+                    cursor, dataset=source, batch_id=batch_id, decision_at=decision)
+        selector.research_receipts = proofs
+
+    def _research_kwargs(self, selector):
+        bound = getattr(self, "_scheduled_quote", None)
+        return {
+            "research_trigger": f"scheduled:{bound[1]:%H:%M}" if bound else "other",
+            "projection": getattr(selector, "research_projection", None) if research_enabled() else None,
+            "tape_codes": getattr(selector, "research_targets", None) if research_enabled("TAPE") else None,
+        }
+
+    @staticmethod
     def _dynamic_source_batches(
         datasets: Sequence[SourceDatasetBatch],
     ) -> list[SourceDatasetBatch]:
@@ -1642,6 +1673,7 @@ class SentimentSnapshotMaterializationService:
                     "selector input view does not match the audited active-stock universe"
                 )
             read_view = prepared.register_read_view(input_candidates)
+            self._capture_projection(selector, audit, base_batches, prepared.read_connection_factory)
             results = selector.run(bundle)
             if self.local_clock_mode() != audit.clock_mode:
                 raise SentimentSnapshotMaterializationError(
@@ -1690,6 +1722,7 @@ class SentimentSnapshotMaterializationService:
             )[:96]
             freshness_seconds = self._freshness_seconds(audit, base_batches)
             published = self.snapshot_repository.stage_and_publish(
+                **self._research_kwargs(selector),
                 snapshot_id=snapshot_id,
                 strategy_id=strategy_id,
                 strategy_version=str(strategy_meta.get("version") or ""),
@@ -1996,6 +2029,7 @@ class SentimentSnapshotMaterializationService:
                 f"{strategy_id} input view does not match the audited active-stock universe"
             )
         read_view = prepared.register_read_view(input_candidates)
+        self._capture_projection(selector, audit, base_batches, prepared.read_connection_factory)
         results = selector.run(bundle)
         source_lineage = [
             item.lineage()
@@ -2135,6 +2169,7 @@ class SentimentSnapshotMaterializationService:
             **dict(extra_metadata or {}),
         }
         return repository.stage_and_publish(
+            **self._research_kwargs(output["selector"]),
             snapshot_id=snapshot_id,
             strategy_id=strategy_id,
             strategy_version=str(strategy_meta.get("version") or ""),

@@ -1,0 +1,52 @@
+{
+  "spec_id": "sentiment_shadow_forward_v2",
+  "purpose": "engineering_capture_only",
+  "promotion_allowed": false,
+  "timezone": "Asia/Shanghai",
+  "calendar": "tushare.trade_cal/SSE",
+  "fixed_slots": ["11:00", "13:30", "14:30"],
+  "sampling_window_seconds": 60,
+  "inputs": {
+    "arms": {
+      "a_share_sentiment": "0.4.4",
+      "a_share_sentiment_v05": "0.5.1",
+      "a_share_sentiment_v06": "0.6.0"
+    },
+    "projection": "p5-v1",
+    "policy": "latest_same_session_native_snapshot_with_postcommit_receipt_by_slot",
+    "fixed_preparation": "paired_044_051_plus_separate_060_never_splice",
+    "manual": "successful_refresh_snapshot_unique_run_id_never_pool_with_fixed",
+    "minimum_intersection_coverage": 0.98,
+    "maximum_quote_age_seconds": 180,
+    "maximum_moneyflow_age_seconds_for_strict_research": 180,
+    "strict_requirements": ["grade_A", "independent_news_receipt", "verified_provider_clocks", "complete_tape"],
+    "missing": "record_gap_never_backfill_never_impute_zero",
+    "no_proxies": ["decision_proxy", "weekday_proxy"]
+  },
+  "windows": {
+    "maximum_validity_seconds_from_original_decision": 300,
+    "minimum_entry_delay_seconds": 60,
+    "entry": "first_executable_at_or_after_max_decision_plus_delay_and_first_visible_strictly_after_confirmation_receipt_before_expiry",
+    "holding_trade_days": {"primary": 3, "auxiliary": [1, 5]},
+    "capture_through_trade_day_offset": 8,
+    "additional_delayed_exit_sessions": 5,
+    "unresolved_exit": "retain_unresolved_block_comparison"
+  },
+  "evaluation_design_not_activated": {
+    "primary_contrast": "paired_daily_net_portfolio_return_difference_vs_frozen_0.5.1_same_inputs",
+    "hypothesis": "confirmation_reduces_adverse_excursion_without_lower_net_portfolio_return",
+    "secondary": ["0.6.0", "0.4.4", "MAE_p90", "drawdown", "turnover_notional_over_mean_nav"],
+    "cash": "one_shared_account_across_slots_per_arm_no_same_day_resale",
+    "round_trip_cost_pct_including_slippage": 0.25,
+    "cost_stress_multiplier": 2,
+    "benchmarks": ["000300.SH", "000905.SH", "000852.SH", "eligible_equal_weight_if_available"],
+    "minimum_completed_trades_per_slice": 30,
+    "minimum_distinct_sessions_per_slice": 20,
+    "review_days": [20, 30, 120, 252],
+    "split": "chronological_development_calibration_locked_test_purge_crossing_exits",
+    "minimum_embargo_trade_days": 5,
+    "inference": "session_block_bootstrap_95pct_primary_FDR_secondary",
+    "stop": "identity_or_input_drift_unresolved_actions_missing_control_or_incomplete_ledger",
+    "activation": "separate_preregistration_after_full_methods_freeze_no_reuse_of_capture_as_holdout"
+  }
+}

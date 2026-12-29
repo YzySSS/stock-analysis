@@ -29,12 +29,14 @@ INTRADAY_REFRESH_JOB = "intraday_refresh"
 SELECTION_INTRADAY_ENRICHMENT_JOB = "selection_intraday_enrichment"
 TRACKING_DEEP_REVIEW_JOB = "tracking_deep_review"
 RESEARCH_REVIEW_JOB = "research_signal_review"
+OBSERVATION_TAPE_JOB = "research_observation_tape"
 SUPPORTED_JOB_TYPES = frozenset(
     {
         INTRADAY_REFRESH_JOB,
         SELECTION_INTRADAY_ENRICHMENT_JOB,
         TRACKING_DEEP_REVIEW_JOB,
         RESEARCH_REVIEW_JOB,
+        OBSERVATION_TAPE_JOB,
     }
 )
 
@@ -605,6 +607,13 @@ class DurableTaskService:
         worker_id: str,
     ) -> dict[str, Any]:
         try:
+            if job_type == OBSERVATION_TAPE_JOB:
+                from app.research.observation_tape import execute_tape
+
+                return execute_tape(
+                    payload,
+                    owns_job=lambda: self.job_states.owns_running_job(task_id, worker_id),
+                )
             if job_type == RESEARCH_REVIEW_JOB:
                 from app.research.reviews import execute_review
 

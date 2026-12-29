@@ -613,7 +613,7 @@ class SentimentCandidateSnapshotRepository:
             validation=validation,
         )
 
-    def publish_snapshot(self, snapshot_id: str) -> SnapshotStageResult:
+    def publish_snapshot(self, snapshot_id: str, *, projection=None, tape_codes=None) -> SnapshotStageResult:
         """Atomically promote one staged snapshot after re-validating stored rows."""
 
         snapshot_id = str(snapshot_id).strip()
@@ -702,7 +702,23 @@ class SentimentCandidateSnapshotRepository:
                     (manifest.get("strategy_id"), snapshot_id),
                 )
                 previous = cursor.fetchone() or {}
+                if metadata.get("research_components") != ([
+                    name for name, value in (("projection", projection), ("tape", tape_codes))
+                    if value is not None
+                ] or None):
+                    raise SnapshotNotPublishableError("missing or unbound research payload")
+                if tape_codes is not None:
+                    from app.research.observation_tape import register_targets
+                    register_targets(cursor, snapshot_id=snapshot_id,
+                                     decision_at=manifest["decision_as_of"], codes=tape_codes)
                 published_at = _local_now_naive()
+                if projection is not None:
+                    from app.stock_selection.projection_store import write_projection
+                    write_projection(cursor, manifest, projection, published_at,
+                                     trigger=metadata["research_trigger"])
+                    # Sidecar writes can wait on a concurrent signal group. The
+                    # publication clock must not claim the pre-lock timestamp.
+                    published_at = _local_now_naive()
                 if self.publication_deadline is not None and published_at >= self.publication_deadline:
                     raise SnapshotNotPublishableError("snapshot missed its scheduled publication deadline")
                 floor = manifest["generated_at"] if "clock_v1" in metadata else manifest["decision_as_of"]
@@ -784,10 +800,22 @@ class SentimentCandidateSnapshotRepository:
             raise SnapshotNotPublishableError("refresh cancelled, reclaimed or already published")
 
     def stage_and_publish(self, **kwargs: Any) -> SnapshotStageResult:
+        from app.stock_selection.candidate_pools import enabled
+        projection = kwargs.pop("projection", None)
+        tape_codes = kwargs.pop("tape_codes", None)
+        trigger = kwargs.pop("research_trigger", "other")
+        components = [name for name, value in (("projection", projection), ("tape", tape_codes))
+                      if value is not None]
+        if components or enabled("FORWARD"):
+            metadata = dict(kwargs.get("metadata") or {})
+            metadata["research_trigger"] = "manual" if self._publication_owner else trigger
+            if components:
+                metadata["research_components"] = components
+            kwargs["metadata"] = metadata
         staged = self.stage_snapshot(**kwargs)
         if not staged.publishable:
             return staged
-        return self.publish_snapshot(staged.snapshot_id)
+        return self.publish_snapshot(staged.snapshot_id, projection=projection, tape_codes=tape_codes)
 
     @staticmethod
     def _visible_manifest_query(snapshot_id, strategy_id, strategy_version, trade_date, decision_as_of):
@@ -922,6 +950,9 @@ class SentimentCandidateSnapshotRepository:
         return self._cache_backend or get_cache_backend()
 
     def _write_latest_pointer(self, strategy_id: str, payload: Mapping[str, Any]) -> None:
+        from app.research.visibility import record_snapshot_visibility
+        record_snapshot_visibility(dict(payload),
+                                   manual_run_id=self._publication_owner[0] if self._publication_owner else None)
         # Cache publication is deliberately outside the MySQL transaction and is
         # best-effort. MySQL remains the source of truth if Redis/memory is down.
         try:

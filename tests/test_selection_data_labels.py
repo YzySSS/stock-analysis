@@ -72,6 +72,36 @@ class SelectionDataLabelTests(unittest.TestCase):
         result = subprocess.run(['node', '-e', script], capture_output=True, encoding='utf-8', check=True)
         self.assertEqual(json.loads(result.stdout), [2, [[True, False, False], [False, True, False]]])
 
+    def test_expiry_downgrades_before_get_and_ignores_stale_or_wrong_snapshot(self):
+        source = (ROOT / 'app/api/web/js/selection.js').read_text(encoding='utf-8')
+        script = source[source.index('function scheduleEvidenceCheck('):source.index('function selectionEvidenceLabel(')]
+        script += """
+        let lastSelectionResponse, evidenceTimer, refresh, response;
+        const setTimeout = fn => {refresh = fn}, clearTimeout = () => {};
+        const renderSelectionResults = () => {}, normalizeRunResponse = r => r, qs = () => ({});
+        let statuses = [];
+        const fetchSelectionRunDetail = async () => {
+          statuses.push(lastSelectionResponse.candidate_pools.conditional[0].signal_state);
+          return {result:response};
+        };
+        (async () => {
+          for (const [snapshot, time] of [['same', 1], ['different', 2], ['same', 2]]) {
+            const freshness = s => ({checked_at:'2026-12-22T11:00:0' + s});
+            const row = {signal_state:'research_met', window_status:'within_window', recheck_ms:100};
+            lastSelectionResponse = {run_id:'r',input_snapshot_id:'same',data_freshness:freshness(1),
+                 checkedLocallyAt:Date.now(),candidate_pools:{conditional:[row]}};
+            response = {run_id:'r', input_snapshot_id:snapshot, data_freshness:freshness(time)};
+            scheduleEvidenceCheck(lastSelectionResponse);
+            await refresh();
+            statuses.push(lastSelectionResponse === response);
+          }
+          console.log(JSON.stringify(statuses));
+        })().catch(err => {console.error(err); process.exitCode = 1;});
+        """
+        result = subprocess.run(['node', '-e', script], capture_output=True, encoding='utf-8', check=True)
+        self.assertEqual(json.loads(result.stdout), ["evidence_missing", False, "evidence_missing", False,
+                                                    "evidence_missing", True])
+
     def test_page_asset_version_changed(self):
         page=(ROOT/'app/api/web/pages/selection.html').read_text()
         self.assertIn('20261204data',page)

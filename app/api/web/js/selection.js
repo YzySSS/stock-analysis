@@ -269,7 +269,7 @@ async function waitForSelectionRun(runId) {
 }
 
 async function fetchSelectionRunDetail(runId, allowMissing = false) {
-  const response = await fetch(`/api/selection/runs/${encodeURIComponent(runId)}`);
+  const response = await fetch(`/api/selection/runs/${encodeURIComponent(runId)}`, {cache: 'no-store'});
   if (allowMissing && response.status === 404) return null;
   if (!response.ok) {
     const text = await response.text();
@@ -367,6 +367,7 @@ async function cancelSelectionRun() {
 }
 
 function renderSelectionRunningPlaceholder() {
+  resetResearchView();
   const body = qs('#selection-results-body');
   const summaryLine = qs('#selection-summary-line');
   const cards = qs('#selection-result-cards');
@@ -387,6 +388,7 @@ function renderSelectionRunningPlaceholder() {
 }
 
 function renderSelectionRunError(error) {
+  resetResearchView();
   const message = error?.message || '运行失败';
   const cancelled = message.includes('任务已取消');
   const body = qs('#selection-results-body');
@@ -617,6 +619,7 @@ function updateRunTimeDisplay() {
 }
 
 function renderSelectionPlaceholder(message = '请先设置条件并点击“运行”，再查看本次选股结果') {
+  resetResearchView();
   const body = qs('#selection-results-body');
   const summaryLine = qs('#selection-summary-line');
   const cards = qs('#selection-result-cards');
@@ -779,12 +782,12 @@ function renderSentimentContextInline(context) {
     theme_leader: '主题龙头轨',
   }[context.primary_lane] || '';
   const entryLabel = {
-    conditions_met: '盘中条件满足·仍为研究候选',
+    conditions_met: '盘中条件满足·仅指原决策时点',
     observe: '盘中条件未齐·仅观察',
     invalid: '证据或交易状态失效',
   }[context.entry_eligibility] || '';
-  const gradeLabel = context.trade_grade_label ? ` · ${context.trade_grade_label}` : '';
-  const tradeLabel = context.trade_signal_label ? ` · ${context.trade_signal_label}` : '';
+  const gradeLabel = context.trade_grade_label ? ` · 原评级 ${context.trade_grade_label}` : '';
+  const tradeLabel = context.trade_signal_label ? ` · 原状态 ${context.trade_signal_label}` : '';
   const dailyLabel = context.daily_trend_label ? ` · ${context.daily_trend_label}` : '';
   const chipLabel = context.chip_structure_label ? ` · ${context.chip_structure_label}` : '';
   const themeLabel = context.market_theme_label ? ` · ${context.market_theme_label}` : '';
@@ -813,14 +816,14 @@ function renderSentimentContextBlock(context) {
     ${context.market_theme_label ? `<div class="muted">主线层级：${escapeHtml(context.market_theme_label)} · 趋势分 ${formatNumber(context.market_theme_trend_score, 1)} · ${escapeHtml(context.market_theme_reason || '-')}</div>` : ''}
     ${context.stock_recognition_label ? `<div class="muted">板块辨识度：${escapeHtml(context.stock_recognition_label)} · 分数 ${formatNumber(context.stock_recognition_score, 1)} · ${escapeHtml(context.stock_recognition_reason || '-')}</div>` : ''}
     ${context.trade_grade_label ? `<div class="muted">决策时评级（仅观察）：${escapeHtml(context.trade_grade_label)} · ${escapeHtml(context.trade_grade_reason || '-')}</div>` : ''}
-    ${context.trade_signal_label ? `<div class="muted">交易状态：${escapeHtml(context.trade_signal_label)} · ${escapeHtml(context.trade_signal_reason || '-')}</div>` : ''}
+    ${context.trade_signal_label ? `<div class="muted">原决策状态：${escapeHtml(context.trade_signal_label)} · ${escapeHtml(context.trade_signal_reason || '-')}</div>` : ''}
     ${context.daily_trend_label ? `<div class="muted">日线趋势：${escapeHtml(context.daily_trend_label)} · 分数 ${formatNumber(context.daily_trend_score, 1)}</div>` : ''}
     ${context.chip_structure_label ? `<div class="muted">筹码结构：${escapeHtml(context.chip_structure_label)} · 分数 ${formatNumber(context.chip_structure_score, 1)}</div>` : ''}
     ${context.market_context_label ? `<div class="muted">大盘环境：${escapeHtml(context.market_context_label)} · 分数 ${formatNumber(context.market_context_score, 1)} · ${escapeHtml(context.market_context_reason || '-')}</div>` : ''}
     ${context.market_index_count ? `<div class="muted">宽基指数：沪深300 ${formatPercent(context.csi300_pct_chg)} · 中证500 ${formatPercent(context.csi500_pct_chg)} · 中证1000 ${formatPercent(context.csi1000_pct_chg)}</div>` : ''}
     ${context.source_credibility_level ? `<div class="muted">信源评级：${escapeHtml(context.source_credibility_level)} · ${formatNumber(context.source_credibility_score, 2)} · ${escapeHtml(context.source_credibility_reason || '-')}</div>` : ''}
     ${context.canonical_events?.length ? `<div class="muted">规范事件：${context.canonical_events.length} 个 · 证据 ${context.evidence_quality?.available_count ?? 0} 条 · ${escapeHtml(context.evidence_quality?.status || 'partial')}</div>` : ''}
-    ${context.entry_eligibility ? `<div class="muted">盘中条件：${escapeHtml({ conditions_met: '满足（影子研究）', observe: '未齐，仅观察', invalid: '失效' }[context.entry_eligibility] || context.entry_eligibility)}${context.entry_block_reasons?.length ? ` · ${escapeHtml(context.entry_block_reasons.slice(0, 4).join(' / '))}` : ''}</div>` : ''}
+    ${context.entry_eligibility ? `<div class="muted">决策时盘中条件：${escapeHtml({ conditions_met: '满足（影子研究）', observe: '未齐，仅观察', invalid: '失效' }[context.entry_eligibility] || context.entry_eligibility)}${context.entry_block_reasons?.length ? ` · ${escapeHtml(context.entry_block_reasons.slice(0, 4).join(' / '))}` : ''}</div>` : ''}
     ${context.decision_as_of ? `<div class="muted">决策截止：${escapeHtml(context.decision_as_of)}${context.valid_until ? ` · 有效至 ${escapeHtml(context.valid_until)}` : ''}</div>` : ''}
     ${context.intraday_path?.data_status ? `<div class="muted">分时路径：${escapeHtml(context.intraday_path.path_state || 'unknown')} · ${escapeHtml(context.intraday_path.data_status)}</div>` : ''}
     ${context.deepseek?.summary ? `<div class="muted">DeepSeek：${escapeHtml(context.deepseek.summary)}${context.deepseek.confidence != null ? ` · 置信度 ${formatNumber(context.deepseek.confidence, 2)}` : ''}</div>` : ''}
@@ -830,7 +833,7 @@ function renderSentimentContextBlock(context) {
 }
 
 function formatTradePlanInline(plan = null, status = null) {
-  if (!plan) return '';
+  if (!plan || (!plan.entry_zone && !plan.entry_price)) return '';
   const entryZone = plan.entry_zone || {};
   const stopLoss = plan.stop_loss || {};
   const takeProfit = Array.isArray(plan.take_profit) ? plan.take_profit : [];
@@ -838,7 +841,7 @@ function formatTradePlanInline(plan = null, status = null) {
   const riskReward = plan.risk_control?.take_profit_1_risk_reward_at_entry_high ?? plan.risk_control?.take_profit_1_risk_reward;
   const riskRewardText = riskReward != null ? ` · 盈亏比 ${formatNumber(riskReward, 2)}` : '';
   const statusText = status?.status_label ? ` · ${status.status_label}` : '';
-  return `买入 ${formatNumber(entryZone.low ?? plan.entry_price, 3)}-${formatNumber(entryZone.high ?? plan.entry_price, 3)} · 止盈 ${formatNumber(firstTakeProfit.price, 3)} · 止损 ${formatNumber(stopLoss.price, 3)}${riskRewardText}${statusText}`;
+  return `历史计划（非操作指令）· 参考区间 ${formatNumber(entryZone.low ?? plan.entry_price, 3)}-${formatNumber(entryZone.high ?? plan.entry_price, 3)} · 止盈 ${formatNumber(firstTakeProfit.price, 3)} · 止损 ${formatNumber(stopLoss.price, 3)}${riskRewardText}${statusText}`;
 }
 
 function formatTurtleShadowInline(plan = null) {
@@ -846,7 +849,7 @@ function formatTurtleShadowInline(plan = null) {
   if (!shadow) return '';
   const state = shadow.state_label || shadow.state || '研究观察';
   if (shadow.state === 'no_trade' || !shadow.entry) {
-    return `海龟V4（研究）：${state} · ${shadow.state_reason || shadow.reasons?.[0] || '条件不足'}`;
+    return `海龟V4（历史研究）：${state} · ${shadow.state_reason || shadow.reasons?.[0] || '条件不足'}`;
   }
   const entry = shadow.entry || {};
   const risk = shadow.risk || {};
@@ -865,7 +868,7 @@ function formatTurtleShadowInline(plan = null) {
   const partialExitText = exits.optional_partial_take_profit != null
     ? ` · 可选减半 ${formatNumber(exits.optional_partial_take_profit, 3)}`
     : '';
-  return `海龟V4（研究）：${state} · 触发 ${formatNumber(entry.trigger, 3)} · 区间 ${formatNumber(entry.zone_low, 3)}-${formatNumber(entry.zone_high, 3)} · 止损 ${formatNumber(risk.initial_stop, 3)} · N20 ${formatNumber(shadow.n20, 3)}${sizing}${addText}${trendExitText}${timeExitText}${partialExitText}`;
+  return `海龟V4（历史研究）：${state} · 触发 ${formatNumber(entry.trigger, 3)} · 区间 ${formatNumber(entry.zone_low, 3)}-${formatNumber(entry.zone_high, 3)} · 止损 ${formatNumber(risk.initial_stop, 3)} · N20 ${formatNumber(shadow.n20, 3)}${sizing}${addText}${trendExitText}${timeExitText}${partialExitText}`;
 }
 
 function renderTradePlanBlock(plan = null, status = null) {
@@ -905,7 +908,7 @@ function renderSelectionResultCards(items = [], emptyText = '暂无达标标的'
     const tradePlanText = formatTradePlanInline(item.trade_plan, item.trade_plan_status);
     const turtlePlanText = formatTurtleShadowInline(item.trade_plan);
     const researchEntryText = item.research_entry_assessment?.research_only
-      ? `影子研究：${item.entry_eligibility === 'conditions_met' ? '盘中条件满足，但不构成买入建议' : item.entry_eligibility === 'invalid' ? '证据或交易状态失效' : '盘中条件未齐，仅观察'}`
+      ? `原决策时影子研究：${item.entry_eligibility === 'conditions_met' ? '盘中条件满足，但不构成买入建议' : item.entry_eligibility === 'invalid' ? '证据或交易状态失效' : '盘中条件未齐，仅观察'}`
       : '';
     return `
       <article class="selection-stock-card">
@@ -969,12 +972,100 @@ function selectionMoneyflowHint(metrics = {}) {
   return '本次未记录可核实的盘中资金时钟';
 }
 
+let evidenceTimer = null;
+
+function signalStateText(item) {
+  return {waiting: '等待确认', research_met: '研究条件满足', evidence_missing: '证据不足',
+    expired: '已过期', invalidated: '已失效', ended: '已结束'}[item.signal_state] || '状态未记录';
+}
+
+function renderCandidatePools(data = {}) {
+  const node = qs('#selection-research-pools');
+  if (!node) return;
+  node.hidden = !data.projection_status;
+  if (data.projection_status !== 'complete' || !data.candidate_pools) {
+    node.textContent = !data.projection_status ? '' : data.projection_status === 'not_recorded'
+      ? '此快照未记录研究分池。' : '分池证据不完整或暂不可用，仅展示原始入选。';
+    return;
+  }
+  const totals = data.filter_summary || {};
+  const labels = {conditional: '条件候选', pending: '等待确认', hot: '热点观察'};
+  const reasons = {original_pass_unconfirmed: '原门槛通过，当前未确认', watch_gate_active: '观察限制',
+    defensive_market_blocks_new_trade: '防御市场', score_in_watch_band: '观察分段',
+    cautious_market_requires_higher_score: '谨慎市场分数不足',
+    cautious_market_requires_direct_catalyst: '谨慎市场要求直接催化',
+    all_deterministic_gates_passed: '原门槛通过', excessive_intraday_amplitude: '振幅过大',
+    untradable_limit_up: '封板不可成交', deep_intraday_low: '盘中低点过低', deep_realtime_loss: '盘中跌幅过大'};
+  const sections = Object.entries(labels).map(([pool, label]) => {
+    const rows = data.candidate_pools[pool] || [];
+    const items = rows.map(row => {
+      const why = (row.reasons || []).slice(0, 2).map(key => reasons[key] || key).join(' · ');
+      return `<li><strong>${escapeHtml(row.name || row.code)}</strong> ${escapeHtml(row.code)}
+        · ${formatNumber(row.score, 2)} 分（原评分第 ${Number(row.score_rank)}）
+        · ${escapeHtml(signalStateText(row))} · ${escapeHtml(why)}
+        · 资金 ${escapeHtml(row.input_quality?.moneyflow_grade || '未核实')}</li>`;
+    }).join('');
+    return `<div><strong>${label} · ${rows.length}</strong>${items ? '<ol>' + items + '</ol>' : ' · 无候选'}</div>`;
+  }).join('');
+  const steps = ['hard_filters', 'global_rules', 'unique', 'scoring', 'quality', 'display'];
+  const names = ['硬门', '全局规则', '去重', '评分', '证据核验（独立）', '分池展示'];
+  const summary = steps.map((name, i) => {
+    const step = totals[name] || {};
+    const notes = Object.entries({...step.first_rejection, ...step.unknown}).map(
+      ([reason, n]) => `${escapeHtml(reason)} × ${Number(n)}`).join('、');
+    return `<div>${names[i]}：${Number(step.passed || 0)} / ${Number(step.input || 0)} ${notes}</div>`;
+  }).join('');
+  node.innerHTML = `<h3>研究分池 · 决策时点</h3>
+    <p class="muted">全市场在册 ${totals.all_active == null ? '未记录' : Number(totals.all_active)} · 范围外 ${totals.excluded_by_scope == null ? '未记录' : Number(totals.excluded_by_scope)} · 同口径输入 ${Number(totals.universe)} · 分池不参与下方原始结果筛选与保存。</p>
+    ${sections}<details><summary>查看逐步筛选与缺口</summary>${summary}</details>`;
+}
+
+function resetResearchView() {
+  lastSelectionResponse = null;
+  clearTimeout(evidenceTimer);
+  renderCandidatePools();
+}
+
+function scheduleEvidenceCheck(data) {
+  clearTimeout(evidenceTimer);
+  const rows = [...(data.items || []), ...Object.values(data.candidate_pools || {}).flat()];
+  const delays = rows.map(row => row.recheck_ms).filter(ms => Number.isFinite(ms) && ms > 0);
+  if (!delays.length || !data.run_id || !data.checkedLocallyAt) return;
+  const delay = Math.max(0, data.checkedLocallyAt + Math.min(...delays) - Date.now());
+  evidenceTimer = setTimeout(async () => {
+    if (lastSelectionResponse !== data) return;
+    // Fail closed first, even when the GET fails. Filtering never restarts the clock.
+    for (const row of rows) {
+      if (!row.recheck_ms || row.recheck_ms > Math.min(...delays)) continue;
+      row.recheck_ms = null;
+      row.market_inputs_current = false;
+      if (!['ended', 'invalidated', 'expired'].includes(row.signal_state)) {
+        row.signal_state = row.window_status === 'within_window' ? 'evidence_missing' : 'expired';
+        row.window_status = 'unknown';
+      }
+    }
+    renderSelectionResults(data);
+    try {
+      const refreshed = await fetchSelectionRunDetail(data.run_id);
+      if (lastSelectionResponse !== data || refreshed?.result?.run_id !== data.run_id ||
+          refreshed.result.input_snapshot_id !== data.input_snapshot_id) return;
+      const prev = Date.parse(data.data_freshness?.checked_at);
+      const next = Date.parse(refreshed.result.data_freshness?.checked_at);
+      if (!(next > prev)) throw new Error('复核时间未更新');
+      lastSelectionResponse = normalizeRunResponse(refreshed.result);
+      renderSelectionResults(lastSelectionResponse);
+    } catch {
+      if (lastSelectionResponse === data) qs('#selection-summary-line').textContent += ' · 状态复核失败，请手动刷新';
+    }
+  }, Math.min(delay, 2147483647));
+}
+
 function selectionEvidenceLabel(item, grade) {
   const state = { within_window: '决策窗口内', expired: '已过期', stale: '数据过期',
     insufficient_time: '剩余不足一分钟' }[item.window_status] || '有效期未核实';
   const flow = { A: '有源时钟', B: '仅采集时间', C: '日频背景', D: '不可用' }[item.input_quality?.moneyflow_grade] || '未核实';
-  const checks = item.market_inputs_current === true ? '查询时行情与资金合格' : '行情或资金未确认';
-  return `<div><span class="badge status-warn">仅观察</span> ${escapeHtml(state)}${grade ? ' · 原始评级：' + escapeHtml(grade) : ''}</div>
+  const checks = item.market_inputs_current === true ? '核验时行情与资金合格' : '行情或资金未确认';
+  return `<div><span class="badge status-warn">仅观察</span> ${escapeHtml(signalStateText(item))} · ${escapeHtml(state)}${grade ? ' · 原始评级：' + escapeHtml(grade) : ''}</div>
     <div class="muted">${escapeHtml(checks)} · 资金：${escapeHtml(flow)} · 报价 ${escapeHtml(item.selected_price_quote_time || '未记录')}</div>`;
 }
 
@@ -994,6 +1085,7 @@ function normalizeRunResponse(result) {
     const selectedPriceQuoteTime = pinned?.selected_price_quote_time || null;
     return {
       window_status: item.window_status,
+      signal_state: item.signal_state, recheck_ms: item.recheck_ms,
       input_quality: item.input_quality,
       market_inputs_current: item.market_inputs_current,
       run_id: item.run_id || result.run_id || null,
@@ -1087,6 +1179,9 @@ function normalizeRunResponse(result) {
     run_id: result.run_id || null,
     requested_strategy_id: result.strategy?.id || result.strategy_id || null,
     input_mode: result.input_mode,
+    input_snapshot_id: result.input_snapshot_id, checkedLocallyAt: Date.now(),
+    projection_status: result.projection_status, candidate_pools: result.candidate_pools,
+    filter_summary: result.filter_summary,
     data_freshness: result.data_freshness,
     strategy: result.strategy || null,
     diagnostics: result.diagnostics || items[0]?.run_diagnostics || null,
@@ -1106,6 +1201,8 @@ function normalizeRunResponse(result) {
 }
 
 function renderSelectionResults(data) {
+  renderCandidatePools(data);
+  scheduleEvidenceCheck(data);
   const body = qs('#selection-results-body');
   const summaryLine = qs('#selection-summary-line');
   const topSummary = qs('#selection-top-summary');
@@ -1179,7 +1276,7 @@ function renderSelectionResults(data) {
     const tradePlanText = formatTradePlanInline(item.trade_plan, item.trade_plan_status);
     const turtlePlanText = formatTurtleShadowInline(item.trade_plan);
     const researchEntryText = item.research_entry_assessment?.research_only
-      ? `影子研究：${item.entry_eligibility === 'conditions_met' ? '盘中条件满足，但不构成买入建议' : item.entry_eligibility === 'invalid' ? '证据或交易状态失效' : '盘中条件未齐，仅观察'}`
+      ? `原决策时影子研究：${item.entry_eligibility === 'conditions_met' ? '盘中条件满足，但不构成买入建议' : item.entry_eligibility === 'invalid' ? '证据或交易状态失效' : '盘中条件未齐，仅观察'}`
       : '';
     const peStatusHint = item.pe_status_label
       ? `PE状态：${item.pe_status_label}${item.pe_status_reason ? `（${item.pe_status_reason}）` : ''}`
@@ -1198,9 +1295,10 @@ function renderSelectionResults(data) {
       `最大回撤：${item.max_drawdown_pct ?? '-'}%`,
       `因子得分：${factorSummary}`,
       renderSentimentContextInline(sentimentContext),
-      `交易状态：${tradeLabel || '-'}${sentimentContext?.trade_signal_reason ? `，${sentimentContext.trade_signal_reason}` : ''}`,
+      `原决策状态：${tradeLabel || '-'}${sentimentContext?.trade_signal_reason ? `，${sentimentContext.trade_signal_reason}` : ''}`,
+      `当前研究状态：${signalStateText(item)}（仅观察）`,
       `分级说明：${sentimentContext?.trade_grade_reason || item.trade_grade_reason || '-'}`,
-      researchEntryText || `买卖计划：${tradePlanText || '-'}`,
+      researchEntryText || `历史研究记录：${tradePlanText || '-'}`,
       `海龟V4研究计划：${turtlePlanText || '-'}`,
       `基础打分：value=${factorScores.value_score ?? '-'}, quality=${factorScores.quality_score ?? '-'}, stability=${factorScores.stability_score ?? '-'}, data=${factorScores.data_quality_score ?? '-'}, completeness=${factorScores.completeness_score ?? '-'}`,
       peStatusHint,
@@ -1257,6 +1355,7 @@ function renderSelectionResults(data) {
           <div class="muted">策略：${escapeHtml(item.strategy_display_name || item.strategy_id || '-')} · 版本：${escapeHtml(item.strategy_version || '-')} · 最新交易日：${escapeHtml(item.latest_trade_date || '-')} · 跟踪状态：${escapeHtml(item.review_status || '-')}</div>
           <div class="muted">行业：${escapeHtml(item.industry_display || '暂无行业')} · 排名：第 ${escapeHtml(String(item.rank_no ?? '-'))} 名 · 总分：${escapeHtml(String(formatNumber(item.score, 2)))}</div>
           <div class="muted">价格跟踪：最新价 ${formatPrice(item.current_price)} · 涨跌幅 <span class="${getPctClass(item.price_change_pct) || ''}">${formatPercent(item.price_change_pct)}</span> · 最大浮盈 <span class="up">${formatPercent(item.max_gain_pct)}</span> · 最大回撤 <span class="down">${formatPercent(item.max_drawdown_pct)}</span></div>
+          ${selectionEvidenceLabel(item, tradeLabel)}
           ${renderTradePlanBlock(item.trade_plan, item.trade_plan_status)}
           <div class="muted">因子得分：${escapeHtml(factorSummary)}</div>
           ${peStatusHint ? `<div class="muted">${escapeHtml(peStatusHint)}</div>` : ''}
@@ -1361,6 +1460,14 @@ async function loadStrategyDetail(strategyId) {
 }
 
 async function loadSelectionResults(runIdOverride = null) {
+  try {
+    await readSelectionResults(runIdOverride);
+  } catch (error) {
+    renderSelectionRunError(error);
+  }
+}
+
+async function readSelectionResults(runIdOverride) {
   const instrumentType = qs('#instrument-type').value || 'stock';
   const limit = Number(qs('#limit').value || 3);
   const runIdInput = (qs('#selection-run-id')?.value || '').trim();
@@ -1377,6 +1484,7 @@ async function loadSelectionResults(runIdOverride = null) {
     const taskRun = await fetchSelectionRunDetail(runId, true);
     if (taskRun) {
       if (!applySelectionRunStatus(taskRun)) {
+        renderSelectionPlaceholder('任务尚未完成或未成功，请检查运行状态');
         const summaryLine = qs('#selection-summary-line');
         if (summaryLine) {
           summaryLine.textContent = `任务 ${runId} 当前状态：${selectionRunStatusLabel(taskRun.status)}，请稍后刷新结果。`;

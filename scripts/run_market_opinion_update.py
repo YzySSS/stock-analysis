@@ -40,6 +40,7 @@ from app.data_ingestion.market_opinion_task_log import (  # noqa: E402
 from app.shared.db import mysql_conn  # noqa: E402
 from app.shared.market_opinion_taxonomy import THEME_INDUSTRY_HINTS, THEME_KEYWORDS  # noqa: E402
 from app.display_cache.events import TaskRunLogger  # noqa: E402
+from app.data_ingestion.providers.receipts import Attempt
 
 TASK_NAME = "market_opinion_update"
 LOCK_NAME = "market_opinion_update_lock"
@@ -987,15 +988,26 @@ def main() -> None:
         parser.error("--as-of cannot be in the future")
     if args.as_of and not args.dry_run:
         parser.error("--as-of requires --dry-run; live collection cannot reconstruct a past snapshot")
+    run_id = f"market_opinion_{as_of.strftime('%Y%m%d_%H%M%S_%f')}"
+    with Attempt("news", run_id, "newsnow",
+                 scheduled=not (args.dry_run or args.sources or args.source_limit or args.source_offset)) as attempt:
+        _scheduled(args, as_of, run_id, attempt)
+
+
+def _scheduled(args, as_of, run_id, attempt):
     lock_handle = acquire_lock()
     if lock_handle is None:
+        attempt.finish("lock_conflict")
         print(json.dumps({"status": "skipped", "reason": "previous_run_still_running"}, ensure_ascii=False))
         return
 
-    sources = select_sources(args)
-    run_id = f"market_opinion_{as_of.strftime('%Y%m%d_%H%M%S')}"
-    logger = TaskRunLogger()
-    logger.start(TASK_NAME, run_id, {"sources": sources, "lookback_days": args.lookback_days, "as_of": as_of.strftime("%Y-%m-%d %H:%M:%S"), "dry_run": args.dry_run})
+    try:
+        sources = select_sources(args)
+        logger = TaskRunLogger()
+        logger.start(TASK_NAME, run_id, {"sources": sources, "lookback_days": args.lookback_days, "as_of": as_of.strftime("%Y-%m-%d %H:%M:%S"), "dry_run": args.dry_run})
+    except BaseException:
+        release_lock(lock_handle)
+        raise
     started = time.time()
     try:
         client = NewsNowClient(timeout_seconds=args.timeout_seconds)
@@ -1005,10 +1017,13 @@ def main() -> None:
         errors: dict[str, str] = {}
         news_archive_events = []
         cutoff = as_of - timedelta(days=args.lookback_days)
+        attempt.request()
         for source_id in sources:
             before = event_evidence_rows
             try:
+                attempt.news_request(source_id)
                 _, rows = client.fetch_source(source_id)
+                attempt.news_response(source_id, rows)
                 fetched += len(rows)
                 if rows and not args.dry_run:
                     from app.data_ingestion.news_history import capture_news
@@ -1097,6 +1112,7 @@ def main() -> None:
                 if event_evidence_rows > before:
                     completed_visible_sources += 1
             except Exception as exc:
+                attempt.news_failure(source_id, exc)
                 failed_sources += 1
                 errors[source_id] = f"{type(exc).__name__}: {str(exc)[:300]}"
         if not args.dry_run and not completed_visible_sources:
@@ -1109,6 +1125,7 @@ def main() -> None:
                 aggregate_as_of.date().isoformat(),
                 aggregate_as_of.strftime("%Y-%m-%d %H:%M:%S"),
             )
+            attempt.news_summary()
         from app.data_ingestion.news_history import live_receipts
         payload = compact_market_opinion_task_metadata(
             {
@@ -1135,8 +1152,10 @@ def main() -> None:
             }
         )
         logger.finish(TASK_NAME, run_id, payload["status"], f"market opinion updated, saved={saved}, sectors={len(summaries)}" + (" 新闻版本封存告警" if payload["news_history_archive"]["status"] == "warning" else ""), payload)
+        attempt.finish("published" if payload["summary_published"] else "no_summary", payload)
         print(json.dumps(payload, ensure_ascii=False, default=str))
     except Exception as exc:
+        attempt.failed(exc)
         payload = {"run_id": run_id, "status": "failed", "error_type": type(exc).__name__, "error": str(exc)[:500]}
         logger.finish(TASK_NAME, run_id, "failed", str(exc)[:500], payload)
         print(json.dumps(payload, ensure_ascii=False))

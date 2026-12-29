@@ -55,6 +55,7 @@ TASK_SCHEDULES = [
     {"task_name": "sentiment_v06_postclose_refresh", "task_label": "盘中研究版收盘数据补齐", "schedule": "交易日 18:57；筹码空时 19:07 重试；19:27、20:27 重验"},
     {"task_name": "operational_read_models_refresh", "task_label": "实时榜单、首页缓存与运维读模型刷新", "schedule": "交易时段每 5 分钟；交易日 19:00"},
     {"task_name": "automatic_strategy_observation", "task_label": "策略配对前瞻观察", "schedule": "交易日 09:25；按已登记的观察周期执行"},
+    {"task_name": "intraday_research_observation", "task_label": "盘中研究采样（工程诊断）", "schedule": "交易日 11:00、13:30、14:30；默认关闭，需独立预登记"},
     {"task_name": "stock_realtime_snapshot_update", "task_label": "实时行情分钟快照", "schedule": "交易日 09:00-15:59 每分钟，脚本内判断交易时段"},
     {"task_name": "portfolio_etf_quote_update", "task_label": "持仓 ETF 行情", "schedule": "交易日 09:00-15:59 每 5 分钟"},
     {"task_name": "market_fund_flow_update", "task_label": "板块资金流快照", "schedule": "交易日 09:00-15:59 每 3 分钟"},

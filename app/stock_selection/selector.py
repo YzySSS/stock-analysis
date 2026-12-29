@@ -62,6 +62,7 @@ class StockSelector:
         self.strategy_overrides = strategy_overrides or {}
         self.last_run_diagnostics: Dict[str, Any] = {}
         self.last_factor_evaluation_trace: List[Dict[str, Any]] = []
+        self.research_inputs = None
         self._apply_strategy_overrides()
 
     def _apply_strategy_overrides(self) -> None:
@@ -2889,7 +2890,30 @@ class StockSelector:
         scored = self.apply_global_live_selection_rules(core_scored)
         if hasattr(self.strategy, "score_diagnostics"):
             self.last_run_diagnostics["score_diagnostics"] = self.strategy.score_diagnostics(scored)
+        if getattr(self, "research_inputs", None) is not None:
+            from app.stock_selection.candidate_pools import STRATEGY, enabled, project
+            decision, datasets = self.research_inputs
+            if self.strategy_id == STRATEGY and enabled():
+                self.research_projection = project(
+                    self.strategy, scored, decision=decision, datasets=datasets,
+                    receipts=getattr(self, "research_receipts", {}),
+                    hard_summary=context["sentiment_v05_filter_summary"],
+                )
+            # Retain every pre-cutoff opportunity, not just saved or displayed picks.
+            self.research_targets = sorted({
+                row["code"] for row in scored
+                if float(row.get("final_score", row.get("score")) or 0) >= 60
+                and row.get("entry_eligibility") != "invalid"
+                and row.get("hard_gate_pass") is not False
+            })
         selected = self.strategy.select(scored)
+        if getattr(self, "research_projection", None) is not None:
+            original_ranks = {row["code"]: n for n, row in enumerate(selected, 1)}
+            for row in self.research_projection["rows"]:
+                row["original_rank"] = original_ranks.get(row["code"])
+            self.research_projection["summary"]["conditional_outside_original"] = sum(
+                row["pool"] == "conditional" and row["original_rank"] is None
+                for row in self.research_projection["rows"])
         self.last_factor_evaluation_trace = self._build_factor_evaluation_trace(
             input_rows=input_rows,
             context=context,

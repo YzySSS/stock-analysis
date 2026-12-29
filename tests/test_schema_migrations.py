@@ -16,6 +16,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class SchemaMigrationRegistryTests(unittest.TestCase):
+    @patch("app.orchestration.research_batch_schema.mysql_maintenance_conn")
+    def test_research_batch_additive_ddl_matches_smoke_inventory(self, factory):
+        from app.orchestration.migration_smoke import REQUIRED_TABLES
+        from app.orchestration.research_batch_schema import ensure_research_batch_schema
+
+        ensure_research_batch_schema()
+        cursor = factory.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        statements = [call.args[0].strip() for call in cursor.execute.call_args_list]
+        self.assertEqual(statements.pop(0), "SET SESSION lock_wait_timeout = 5")
+        tables = [re.match(r"CREATE TABLE IF NOT EXISTS (\w+)", sql).group(1) for sql in statements]
+        self.assertEqual(len(tables), 12)
+        self.assertEqual(len(set(tables)), 12)
+        self.assertTrue(set(tables) <= REQUIRED_TABLES)
+        self.assertTrue(all("ENGINE=InnoDB" in sql for sql in statements))
+
     def test_empty_database_smoke_rejects_production_or_wrong_database(self):
         with self.assertRaises(ValueError):
             validate_smoke_database_name("stock", "stock")
@@ -46,7 +61,7 @@ class SchemaMigrationRegistryTests(unittest.TestCase):
         self.assertEqual(versions, sorted(versions))
         self.assertEqual(len(versions), len(set(versions)))
         self.assertEqual(versions[0], "0001")
-        self.assertEqual(versions[-1], "0041")
+        self.assertEqual(versions[-2:], ["0041", "0042"])
         self.assertIn("realtime moneyflow batch and receipt clocks", names)
         self.assertTrue(any("market opinion" in name for name in names))
         self.assertTrue(any("realtime" in name for name in names))
