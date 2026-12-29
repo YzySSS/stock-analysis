@@ -1,5 +1,7 @@
 # 当前服务器部署模板
 
+**第一批隔离候选（迁移 0042）**：先读 [OpenClaw 执行与回传指令](OPENCLAW_BATCH_A_ACCEPTANCE_20261229.md)，再对照 [Phase 5～10 完整评审计划](PHASE_5_10_REMEDIATION_PLAN_20261229.md)。P5、P8a、P9a 默认关闭；采集计划须当日 09:00 前登记，盘中观察周期须在起始自然日前登记。旧开盘周期不得复用或覆盖，不直接替换生产。
+
 **重构增量**：先读 [验收问题及本轮候选边界](ACCEPTANCE_FIXES_20261215.md) 和 [迁移 0041、采集对照与回退](REFACTOR_ACCEPTANCE.md)。以下历史章节按各自版本解释；09:25 独立批次按注册表的生效日期选择，禁止覆盖旧登记。
 
 这些文件复现当前单机部署边界：FastAPI 只监听 loopback，Nginx 提供 HTTPS

@@ -6,13 +6,15 @@
 
 ## 当前策略范围
 
+[Phase 5～10 完整整改计划（原评审稿）](deploy/PHASE_5_10_REMEDIATION_PLAN_20261229.md) · [第一批代码与 OpenClaw 隔离部署、交易日验收、回退](deploy/OPENCLAW_BATCH_A_ACCEPTANCE_20261229.md)。第一批仅实现 P5＋P8a＋P9a：在 0.5.1 原结果之外增加研究分池、独立采集回执、盘中预登记与后续证据封存。需追加迁移到 **0042**；四项能力默认关闭，不改变现有评分，不是策略晋级或收益验证。请勿把旧开盘周期用于新代码。
+
 [代码与策略审查](docs/stock_analysis_review_2026-12-14.md) · [分阶段整改及验收](docs/stock_analysis_remediation_2026-12-14.md)
 
 [12 月 15 日验收问题与候选修复对照](deploy/ACCEPTANCE_FIXES_20261215.md)：先确认目标提交和冻结研究身份。本地测试不代表已部署、实盘收益或生产性能达标。
 
 [Phase 1～4 云端发布与交易日验收指令](deploy/OPENCLAW_PHASE1_4_ACCEPTANCE_20261226.md) · [可选行情与资金整批接入](deploy/QUOTE_BRIDGE.md)。本轮默认不引入新供应商，不修改冻结评分；12 月 28 日启用独立开盘观察周期，旧周期仅供复核。
 
-**升级前看 [数据与研究链路交付、验证和回退](deploy/REFACTOR_ACCEPTANCE.md)**。需先执行增量迁移 0041，采集、API、定时物化和 Worker 同步升级。旧资金行不推测时间，缺真实源时钟时不能用于严格确认。研究对照不改历史分数、持仓或下单。
+**前序版本**：[数据与研究链路交付、验证和回退](deploy/REFACTOR_ACCEPTANCE.md) 记录了迁移 0041，采集、API、定时物化和 Worker 需同步升级。旧资金行不推测时间，缺真实源时钟时不能用于严格确认。研究对照不改历史分数、持仓或下单。
 
 股票选股仅保留 A 股舆情系列。以 [注册表](app/strategies/registry/strategies.yaml) 和运行能力接口为准。提交必须指定策略，不会自动晋级：
 
